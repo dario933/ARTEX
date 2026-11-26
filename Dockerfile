@@ -164,6 +164,7 @@ ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates ripgrep curl wget vim git jq unzip xz-utils \
       dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
+      whatweb gobuster perl libjson-perl libnet-ssleay-perl bsdextrautils procps openssl \
     && rm -rf /var/lib/apt/lists/*
 # Node 22 from the official nodejs.org tarball: bookworm's apt nodejs is 18,
 # Playwright requires >=20, and 20 is end-of-life. 22 matches the CI and release
@@ -211,6 +212,55 @@ RUN set -eux; \
     echo "nuclei templates visible at build time: $templates"; \
     test "$templates" -gt 10000
 
+# Extra tools (Dario 2026-11-25): trivy (dependency/config CVE scanning), amass
+# (asset discovery), testssl.sh (TLS grading), nikto (legacy web scanner). whatweb
+# and gobuster come from apt above. Every source tarball is pinned by SHA-256 and
+# downloaded over TLS; the block fails closed on any architecture other than
+# amd64 rather than shipping a tool set nobody verified.
+ARG TRIVY_VERSION=0.76.2
+ARG TRIVY_SHA256_AMD64=bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
+ARG AMASS_VERSION=5.1.3
+ARG AMASS_SHA256_AMD64=4c12b725e4ce4981ece93a5e1566bd7391be1f349468856a79d31a43012ae201
+ARG TESTSSL_VERSION=3.2.5
+ARG TESTSSL_SHA256=23bb53d50ae093b89631e9fff547c087f632bf35f7a3d7dc78dd4ffff56cd779
+ARG NIKTO_VERSION=2.5.0
+ARG NIKTO_SHA256=fb0dc4b2bc92cb31f8069f64ea4d47295bcd11067a7184da955743de7d97709d
+RUN set -eux; \
+    test "${TARGETARCH:-amd64}" = "amd64"; \
+    fetch_checked() { \
+      url="$1"; want="$2"; out="$3"; \
+      curl -fsSL "$url" -o "/tmp/$out"; \
+      got="$(sha256sum "/tmp/$out" | cut -d' ' -f1)"; \
+      if [ "$want" != "$got" ]; then echo "checksum mismatch for $out: want $want got $got" >&2; exit 1; fi; }; \
+    mkdir -p /tmp/x /opt/nikto /opt/testssl; \
+    fetch_checked "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+      "$TRIVY_SHA256_AMD64" trivy.tgz; \
+    tar -xzf /tmp/trivy.tgz -C /tmp/x trivy; \
+    install -m 0755 /tmp/x/trivy /usr/local/bin/trivy; \
+    fetch_checked "https://github.com/owasp-amass/amass/releases/download/v${AMASS_VERSION}/amass_linux_amd64.tar.gz" \
+      "$AMASS_SHA256_AMD64" amass.tgz; \
+    tar -xzf /tmp/amass.tgz -C /tmp/x; \
+    install -m 0755 /tmp/x/amass_linux_amd64/amass /usr/local/bin/amass; \
+    fetch_checked "https://github.com/testssl/testssl.sh/archive/refs/tags/v${TESTSSL_VERSION}.tar.gz" \
+      "$TESTSSL_SHA256" testssl.tgz; \
+    tar -xzf /tmp/testssl.tgz -C /tmp/x; \
+    cp -a "/tmp/x/testssl.sh-${TESTSSL_VERSION}/." /opt/testssl/; \
+    chmod 0755 /opt/testssl/testssl.sh; \
+    ln -sf /opt/testssl/testssl.sh /usr/local/bin/testssl.sh; \
+    fetch_checked "https://github.com/sullo/nikto/archive/refs/tags/${NIKTO_VERSION}.tar.gz" \
+      "$NIKTO_SHA256" nikto.tgz; \
+    tar -xzf /tmp/nikto.tgz -C /tmp/x; \
+    cp -a "/tmp/x/nikto-${NIKTO_VERSION}/." /opt/nikto/; \
+    chmod 0755 /opt/nikto/program/nikto.pl; \
+    ln -sf /opt/nikto/program/nikto.pl /usr/local/bin/nikto; \
+    rm -rf /tmp/x /tmp/trivy.tgz /tmp/amass.tgz /tmp/testssl.tgz /tmp/nikto.tgz; \
+    trivy --version; \
+    amass -h >/dev/null 2>&1 || true; \
+    testssl.sh --version >/dev/null; \
+    nikto -Version >/dev/null; \
+    whatweb --version >/dev/null; \
+    gobuster --help >/dev/null
+
 # bbot recursive recon orchestrator (#117): blacklanternsecurity/bbot, AGPL-3.0
 # (same license as ARTEX; standalone CLI dependency, not linked code). Pinned
 # version, own venv to isolate from the image python. Module dependencies are
@@ -238,6 +288,84 @@ RUN set -eux; \
     bbot --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs --no-color >/tmp/bbot-dry.log 2>&1 || true; \
     ! grep -qE "Installing|ERRR|CRITICAL" /tmp/bbot-dry.log || { cat /tmp/bbot-dry.log; exit 1; }
 
+
+# WordPress + code/skill audit lanes (Dario 2026-11-26 "do all suggested upgrades").
+# - wordfence CVE nuclei templates: 89k core/plugin/theme templates with real
+#   matchers, baked under /opt/nuclei-templates/wordpress (NUCLEI_TEMPLATES_DIR
+#   already points at the parent, so every scan sees them). Pinned by commit;
+#   an id collision with the official set fails the build.
+# - SecLists (pinned tarball, SHA-256): fuzzing wordlists for ffuf/gobuster.
+#   The giant sections nobody's scan uses (Passwords 661 MB, DNS 287 MB,
+#   User-Agents 367 MB, Words 121 MB, Zip-Bombs 56 MB, .bin) are stripped after
+#   extraction; the assertion is the exact surviving file count.
+# - Python venv /opt/pytools: impacket (SMB/SAMR/AD CLIs — the image python is
+#   not the one that runs them, so each CLI is a wrapper exec'ing the venv
+#   python), semgrep (the codeaudit skill's engine), skillspector (skill-pack
+#   security scanner; --no-llm static mode needs no keys, OSV lookups fall back
+#   offline behind an egress allowlist).
+ARG WORDFENCE_COMMIT=0807f06785a1b59d89946986faaeca070607e7a7
+ARG SECLISTS_VERSION=2026.2
+ARG SECLISTS_SHA256=696d872f543bbbcdcbed64f1dd73671167b2d0281c074121cf63f3dd6ace386d
+ARG IMPACKET_VERSION=0.13.1
+ARG SEMGREP_VERSION=1.187.0
+ARG SKILLSPECTOR_VERSION=2.13.7
+RUN set -eux; \
+    mkdir -p /tmp/wf; \
+    git -C /tmp/wf init -q; \
+    git -C /tmp/wf remote add origin https://github.com/topscoder/nuclei-wordfence-cve; \
+    git -C /tmp/wf fetch --quiet --depth 1 origin "$WORDFENCE_COMMIT"; \
+    git -C /tmp/wf checkout -q FETCH_HEAD; \
+    commit="$(git -C /tmp/wf rev-parse HEAD)"; \
+    if [ "$commit" != "$WORDFENCE_COMMIT" ]; then echo "wordfence commit mismatch: want $WORDFENCE_COMMIT got $commit" >&2; exit 1; fi; \
+    mkdir -p /opt/nuclei-templates/wordpress; \
+    cp -a /tmp/wf/nuclei-templates/. /opt/nuclei-templates/wordpress/; \
+    rm -rf /tmp/wf; \
+    printf '%s\n' \
+      'import glob, sys' \
+      'def ids(root, skip=None):' \
+      '    s = set()' \
+      '    for f in glob.glob(root + "/**/*.yaml", recursive=True):' \
+      '        if skip and skip in f: continue' \
+      '        with open(f, errors="replace") as fh:' \
+      '            for l in fh:' \
+      '                if l.startswith("id:"):' \
+      '                    s.add(l.strip()[3:]); break' \
+      '    return s' \
+      'a = ids("/opt/nuclei-templates", skip="/wordpress/")' \
+      'b = ids("/opt/nuclei-templates/wordpress")' \
+      'print("official:", len(a), "wordpress:", len(b), "collisions:", len(a & b))' \
+      'sys.exit(1 if (a & b) or len(b) < 80000 else 0)' \
+      > /tmp/ids.py; \
+    python3 /tmp/ids.py; \
+    curl -fsSL "https://github.com/danielmiessler/SecLists/archive/refs/tags/${SECLISTS_VERSION}.tar.gz" -o /tmp/seclists.tgz; \
+    got="$(sha256sum /tmp/seclists.tgz | cut -d' ' -f1)"; \
+    if [ "$SECLISTS_SHA256" != "$got" ]; then echo "checksum mismatch for seclists.tgz: want $SECLISTS_SHA256 got $got" >&2; exit 1; fi; \
+    mkdir -p /opt/wordlists; \
+    tar -xzf /tmp/seclists.tgz -C /opt/wordlists; \
+    rm -f /tmp/seclists.tgz; \
+    cd /opt/wordlists/SecLists-${SECLISTS_VERSION}; \
+    rm -rf .bin .github Passwords Discovery/DNS Fuzzing/User-Agents \
+           Miscellaneous/Words Miscellaneous/Security-Question-Answers Miscellaneous/Danish-Wordlists-n0kovo \
+           Payloads/Zip-Bombs; \
+    cd /; \
+    sc="$(find /opt/wordlists -type f | wc -l)"; \
+    echo "baked wordlists: $sc files"; \
+    test "$sc" -eq 767; \
+    python -m venv /opt/pytools; \
+    /opt/pytools/bin/pip install --no-cache-dir \
+      "impacket==${IMPACKET_VERSION}" "semgrep==${SEMGREP_VERSION}" "skillspector==${SKILLSPECTOR_VERSION}"; \
+    ln -sf /opt/pytools/bin/semgrep /usr/local/bin/semgrep; \
+    ln -sf /opt/pytools/bin/skillspector /usr/local/bin/skillspector; \
+    impclis="$(ls /opt/pytools/bin/*.py | wc -l)"; \
+    for f in /opt/pytools/bin/*.py; do \
+      ln -sf "$f" "/usr/local/bin/$(basename "$f" .py)"; \
+    done; \
+    echo "impacket CLIs linked: $impclis"; \
+    test "$impclis" -ge 60; \
+    semgrep --version; \
+    skillspector --help >/dev/null; \
+    secretsdump -h >/dev/null; \
+    psexec -h >/dev/null
 
 # Preinstall Playwright MCP and CLI (globally) so no network download is needed at runtime.
 # @playwright/mcp: the seeded browser MCP runs the playwright-mcp binary directly.
