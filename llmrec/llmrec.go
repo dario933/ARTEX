@@ -193,6 +193,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 		var (
 			textBuf     strings.Builder
 			thinkingBuf strings.Builder
+			toolCalls   int
 			usage       llm.Usage
 			stopReason  string
 			streamErr   error
@@ -242,6 +243,8 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				if recordBodies {
 					textBuf.WriteString(ev.Text)
 				}
+			case llm.SEToolUseStart:
+				toolCalls++
 			case llm.SEThinkingDelta:
 				if recordBodies {
 					thinkingBuf.WriteString(ev.Text)
@@ -267,6 +270,29 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 					finish(errStreamAbandoned)
 				default:
 					finish(nil)
+				}
+				return
+			}
+		}
+
+		// Stream completed normally — but "normal" only means no transport
+		// error. A provider (or gateway) can return 200 OK and still produce
+		// nothing: an SSE data: frame carrying choices:[] plus an embedded
+		// error object is parsed by norma as zero events, so the stream ends
+		// as a clean empty completion and the turn would close as
+		// ReasonCompleted with an empty "(no text summary; terminal state
+		// completed…)" — and be logged as a 0-token ok row. Surface the real
+		// error instead, so the harness ends the turn as model_error and the
+		// ledger records status=error.
+		empty := textBuf.Len() == 0 && thinkingBuf.Len() == 0 && toolCalls == 0 &&
+			stopReason == "" && usage == (llm.Usage{})
+		if empty {
+			if derr := diagnoseEmptyCompletion(ctx, capt); derr != nil {
+				// finish records this call as status=error with the recovered
+				// message before the error is yielded on.
+				finish(derr)
+				if !yield(llm.StreamEvent{}, derr) {
+					return
 				}
 				return
 			}
