@@ -19,19 +19,19 @@ baked, playbook shipped, parse-tested) or **installed** (tool present, no playbo
 
 | Class | Lane (skills/) | Tools | Status (2026-11-26) |
 |---|---|---|---|
-| Web apps / APIs | api-recon, api-security, web-authz-session | nuclei 89K+ templates, httpx, subfinder, katana, ffuf, dalfox, sqlmap, nikto, whatweb, semgrep | live-run 2026-11-27 (dmeomaha.com, task #4) |
-| WordPress | wordpress-recon | 89K Wordfence nuclei templates, nuclei | live-run 2026-11-27 (dmeomaha.com, task #4) |
+| Web apps / APIs | api-recon, api-security, web-authz-session | nuclei 89K+ templates, httpx, subfinder, katana, ffuf, dalfox, sqlmap, nikto, whatweb, semgrep, zap 2.17.0 (built 2026-11-27) | live-run 2026-11-27 (dmeomaha.com, task #4) |
+| WordPress | wordpress-recon | 89K Wordfence nuclei templates, nuclei, wpscan 3.8.28 (built 2026-11-27) | live-run 2026-11-27 (dmeomaha.com, task #4) |
 | BaaS backends (Base44/Supabase/Firebase) | baas-platform-recon | JS-bundle key extraction, PostgREST probes | live-run 2026-11-27 (dmeomaha.com, task #4) |
 | TLS / browser-facing config | tls-config-baseline | testssl.sh, nmap ssl scripts | live-run 2026-11-27 (dmeomaha.com, task #4) |
 | LLM jailbreak / prompt injection | (runbook) | garak (vendored), Strix 1.7.1 (scanbox, verified running) | tool-verified; no target run yet |
 | Agent toolchain (MCP servers, tool perms) | (runbook) | agentshield, mcp-shodan (vendored) | installed |
 | Agent playbooks / skill files | skill-audit | SkillSpector, semgrep | built (used on ARTEX's own skills) |
-| Cloud (AWS/GCP/Azure) | **cloud-recon** (new) | aws cli v2 2.42.4, gcloud 594.0.1, trivy config | built 2026-11-26 |
+| Cloud (AWS/GCP/Azure) | **cloud-recon** (new) | aws cli v2 2.42.4, gcloud 594.0.1, trivy config, prowler 5.52.0, scout-suite 5.14.0, checkov 3.4.11, pacu 1.7.0 (built 2026-11-27) | built 2026-11-27 |
 | CI/CD + git + pipeline secrets | **cicd-git-secrets** (new) | gitleaks 8.30.1, trufflehog 3.100.1, trivy, semgrep, gh | built 2026-11-26 |
 | Kubernetes / containers | **k8s-cluster-audit** (new) | helm 3.18.6, kube-hunter 0.6.8, trivy image, K8s API (no baked kubectl — see note) | built 2026-11-26 |
 | Mobile (APK/IPA) | **mobile-app-testing** (new) | apktool 3.0.3, jadx 1.5.7, OpenJDK 17, strings/xxd | built 2026-11-26 |
 | Firmware / IoT | **firmware-iot** (new) | binwalk 2.3.4 (pinned git ref; v3 is Rust-only with no buildable dist, PyPI stuck at 2.1.0), strings/file/readelf/objcopy/xxd, hashcat (offline cracking of baked hashes) | built 2026-11-26 |
-| AD / Windows (surface level) | (runbook) | Impacket 0.13.1 (psexec, secretsdump, GetNPUsers, 60+ CLIs) | built (deep AD intentionally out of scope per Dario) |
+| AD / Windows (surface level) | **ad-surface** (runbook) | Impacket 0.13.1 (psexec, secretsdump, GetNPUsers, 60+ CLIs), bloodhound-python 1.9.0, smbmap 1.10.8 (built 2026-11-27; responder = documented known gap, not baked) | built 2026-11-27 (deep AD intentionally out of scope per Dario) |
 | Recon orchestration | bbot-recon, scopesentry | bbot 3.0.2, amass, httpx, subfinder | built |
 | Source code / third-party | codeaudit, third-party-code-review, patch-diff | semgrep, trivy, skill-audit | built |
 

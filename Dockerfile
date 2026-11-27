@@ -475,6 +475,85 @@ RUN set -eux; \
     kube-hunter --help >/dev/null; \
     binwalk --help
 
+# CyberStrikeAI tool merge (Dario 2026-11-27; borrow the tool catalog, keep ARTEX
+# architecture — see HANDOFF-2026-11-27-cyberstrikeai-tools.md). Tool parameter
+# knowledge + missing binaries from the open Sycun/CyberStrikeAI fork (Apache-2.0,
+# pin b3a9ed78916697c38c184f0f456fe41870656ffa). Eight tools baked:
+#   prowler, smbmap, bloodhound, checkov, scout, pacu, wpscan, zap.
+# Responder is a documented known-gap (PyPI name squatted; upstream is Python 2 /
+# no usable license) — see THIRD_PARTY_NOTES.md.
+#
+# Three isolated venvs because the AWS stacks fight over boto3/botocore at install
+# time (same isolation trick as the binwalk/pytools split):
+#   /opt/pycloud  prowler + smbmap + bloodhound   (cloud posture + AD ingest)
+#   /opt/pyiacc   checkov + scoutsuite            (IaC + cloud audit)
+#   /opt/pacu     pacu                            (AWS misconfig checks)
+# Every CLI is symlinked into /usr/local/bin like the other baked tools, and the
+# block fails closed if any one of the eight does not answer with a real version.
+ARG PROWLER_VERSION=5.52.0
+ARG SMBMAP_VERSION=1.10.8
+ARG BLOODHOUND_VERSION=1.9.0
+ARG CHECKOV_VERSION=3.4.11
+ARG SCOUTSUITE_VERSION=5.14.0
+ARG PACU_VERSION=1.7.0
+ARG WPSCAN_GEM_VERSION=3.8.28
+ARG WPSCAN_GEM_SHA256=d076ce46cc1839579fa915e520ddcbd1368e576e069b55e64f6056e55fa7eb54
+# ZAP 2.17.0 stable, NOT the weekly: the weekly D-2026-11-25 build requires Java 21
+# but this image ships Java 17 (bbot's install already provides it). 2.17.0 is the
+# newest stable tag and runs on 17. Standalone zip, no bundled JRE — uses system Java.
+ARG ZAP_VERSION=2.17.0
+ARG ZAP_SHA256=94c8f767b1c2e94f0db66b3ae56514d5e3f5a728ee1b6c798e0c8fe2d61fbff0
+RUN set -eux; \
+    fetch_checked() { \
+      url="$1"; want="$2"; out="$3"; \
+      curl -fsSL "$url" -o "/tmp/$out"; \
+      got="$(sha256sum "/tmp/$out" | cut -d' ' -f1)"; \
+      if [ "$want" != "$got" ]; then echo "checksum mismatch for $out: want $want got $got" >&2; exit 1; fi; }; \
+    # --- venv A: prowler + smbmap + bloodhound --- \
+    python -m venv /opt/pycloud; \
+    /opt/pycloud/bin/pip install --no-cache-dir \
+      "prowler==${PROWLER_VERSION}" \
+      "smbmap==${SMBMAP_VERSION}" \
+      "bloodhound==${BLOODHOUND_VERSION}"; \
+    ln -sf /opt/pycloud/bin/prowler /usr/local/bin/prowler; \
+    ln -sf /opt/pycloud/bin/smbmap /usr/local/bin/smbmap; \
+    ln -sf /opt/pycloud/bin/bloodhound-python /usr/local/bin/bloodhound-python; \
+    # --- venv B: checkov + scoutsuite --- \
+    python -m venv /opt/pyiacc; \
+    /opt/pyiacc/bin/pip install --no-cache-dir \
+      "checkov==${CHECKOV_VERSION}" \
+      "scoutsuite==${SCOUTSUITE_VERSION}"; \
+    ln -sf /opt/pyiacc/bin/checkov /usr/local/bin/checkov; \
+    ln -sf /opt/pyiacc/bin/scout /usr/local/bin/scout; \
+    # --- venv C: pacu --- \
+    python -m venv /opt/pacu; \
+    /opt/pacu/bin/pip install --no-cache-dir "pacu==${PACU_VERSION}"; \
+    ln -sf /opt/pacu/bin/pacu /usr/local/bin/pacu; \
+    # --- wpscan (ruby) --- \
+    apt-get update && apt-get install -y --no-install-recommends \
+      ruby-dev libcurl4-openssl-dev libxml2-dev libxslt1-dev libyajl-dev libsqlite3-dev \
+    && rm -rf /var/lib/apt/lists/*; \
+    fetch_checked "https://rubygems.org/downloads/wpscan-${WPSCAN_GEM_VERSION}.gem" \
+      "$WPSCAN_GEM_SHA256" wpscan.gem; \
+    gem install --no-document /tmp/wpscan.gem; \
+    # --- ZAP 2.17.0 standalone (runs on the image's Java 17) --- \
+    fetch_checked "https://github.com/zaproxy/zaproxy/releases/download/v${ZAP_VERSION}/ZAP_${ZAP_VERSION}_Crossplatform.zip" \
+      "$ZAP_SHA256" zap.zip; \
+    mkdir -p /opt/zap; \
+    unzip -q /tmp/zap.zip -d /opt/zap; \
+    ln -sf "/opt/zap/ZAP_${ZAP_VERSION}/zap.sh" /usr/local/bin/zap.sh; \
+    rm -f /tmp/zap.zip /tmp/wpscan.gem; \
+    # --- build-time version receipts: fail the build if any of the 8 is silent --- \
+    prowler --version 2>&1 | grep -qE "^Prowler [0-9]"; \
+    smbmap -h 2>&1 | grep -qE "usage: smbmap"; \
+    bloodhound-python -h 2>&1 | grep -qE "usage: bloodhound-python"; \
+    checkov -v 2>&1 | grep -qE "^${CHECKOV_VERSION}$"; \
+    scout -v 2>&1 | grep -qE "Scout Suite ${SCOUTSUITE_VERSION}"; \
+    pacu --version 2>&1 | grep -qE "Pacu ${PACU_VERSION}"; \
+    wpscan --version 2>&1 | grep -qiE "Version ${WPSCAN_GEM_VERSION}"; \
+    timeout 180 zap.sh -h 2>&1 | grep -qE "zap.sh \[Options\]"; \
+    echo "CSA bake: prowler smbmap bloodhound-python checkov scout pacu wpscan zap.sh all answer"
+
 # Preinstall Playwright MCP and CLI (globally) so no network download is needed at runtime.
 # @playwright/mcp: the seeded browser MCP runs the playwright-mcp binary directly.
 # `npx @playwright/mcp` is not used: it queries the npm registry on every start even

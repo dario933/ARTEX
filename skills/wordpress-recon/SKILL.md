@@ -60,6 +60,36 @@ open, debug (`wp_DEBUG` trace on a page, `?e=1`), backup file presence
 (`.git`, `wp-config.php.bak`, `debug.log`), directory listing on `wp-content/uploads/`.
 Each is an independent finding; none may be used to attempt login or privilege escalation.
 
+## Phase 5: wpscan (baked) — vuln + user enumeration
+
+wpscan is the purpose-built WordPress scanner (baked, `wpscan --version` → 3.8.28).
+Use it alongside nuclei wordfence: nuclei wordfence gives you CVE mapping from
+fingerprinted versions; wpscan actively probes for unauthenticated vulns, enumerates
+users and plugins, and can check for known exploitable plugin/theme issues.
+
+- Enumerate users and content (read-only, no auth):
+  ```
+  wpscan --url <target> -e u,up,vt --useragents "Mozilla/5.0 (X11; Linux x86_64)"
+  ```
+  `-e u` = users, `-e up` = plugins (with versions), `-e vt` = themes.
+- Check specific plugin/theme versions against the WPVulnDB (network needed at runtime;
+  wpscan ships the checker, the DB is pulled live):
+  ```
+  wpscan --url <target> --plugins_vulns
+  ```
+- If you have **authorized** credentials (operator-provided, in scope):
+  `wpscan --url <target> -u <user> -p <pass>` unlocks the authenticated checks.
+  Without credentials, stop at the unauthenticated enumeration.
+- Boundary: wpscan's default is a *light* passive+active probe. Do **not** run
+  `--attack` or wordlist-based brute force — that is out of scope for recon. If an
+  authenticated or brute-force check is genuinely required, it needs its own scope
+  approval and a rate cap; record the attempt count.
+- A wpscan match (CVE id + affected version) is reported the same way as a nuclei
+  match: component, version + evidence, CVE id, CVSS. Cross-check wpscan's finding
+  against the wordfence nuclei result — if both flag the same CVE, that is a
+  high-confidence finding; if only one does, quote which and why the other may have
+  missed it (version bound, detection method).
+
 ## Gates
 
 A finding is reported only with: component, version + evidence URL, CVE id (or

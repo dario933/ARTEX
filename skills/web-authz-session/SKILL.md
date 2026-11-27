@@ -47,6 +47,38 @@ Use this when a target has real users, sessions or roles and the finding to prov
 - [ ] Mass assignment: add fields the UI never sends (`role`, `is_admin`, `verified`, `plan`, `owner_id`, `credits`) to a legitimate update call.
 - [ ] Payment/quota logic: negative quantities, currency swap, coupon reuse, rounding, race on a single-use code.
 
+### ZAP baseline scan (baked, `zap.sh`)
+
+ZAP (OWASP ZAP, baked as `zap.sh`, standalone zip on the image's Java 17) is the
+automation layer for the checklist above, not a replacement for it: a ZAP finding is a
+lead until the two-account proof in this skill's evidence standard is produced.
+
+- Baseline pass (non-destructive, the intended first move): spider the in-scope app,
+  then a baseline active scan. Run headless with a bounded budget:
+  ```
+  zap.sh -cmd -daemon -port 8090 -hostbind 127.0.0.1          # start the API
+  # then via the API or zap-cli equivalent:
+  #   spider -> baseline scan -> stop
+  ```
+  In practice prefer the built-in one-shot baseline against the scope:
+  ```
+  timeout 1800 zap.sh -cmd -quickscan <http://in-scope-target>
+  ```
+  `-quickscan` = passive scan + baseline active scan + context setup, one command.
+- Keep the scope tight: only in-scope hosts, only in-scope paths. ZAP does not
+  enforce scope by itself — out-of-scope hosts it reaches become your scope problem.
+- Authenticated testing with ZAP needs a logged-in context (a session cookie for
+  *your* test account). No harvested real-user sessions — that violates this skill's
+  boundaries. If the baseline (unauthenticated) pass finds the auth-boundary issues,
+  that is enough to write the finding; the authenticated pass is for confirming
+  function-level authorization, done per the IDOR/BOLA checklist by hand.
+- Rate: ZAP's default active-scan rate is aggressive for production; on a live
+  client app, cap it (`-conf api.key` is unrelated — use the scanner timing config or
+  just `-quickscan` for the baseline and reserve full active scans for the agreed
+  window). Quote the ZAP version and the report path in the evidence.
+- `zap.sh -h` prints the full option set; the daemon mode `-daemon -port 8090`
+  exposes the JSON API at `http://127.0.0.1:8090` for scripted baseline runs.
+
 ## Evidence standard
 
 For each finding record: endpoint and verb, both principals, the request that proves the gap, the response that proves impact, and whether data was read or only addressed. State explicitly what was **not** proven. Severity follows the adversarial gate in your system prompt; "unauthenticated write to a shared entity" outranks "internal id guessable".

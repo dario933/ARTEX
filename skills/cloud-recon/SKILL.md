@@ -45,6 +45,38 @@ Cloud findings almost never start from a port scan: they start from a credential
 - [ ] `trivy` against any IaC the client shares (Terraform, CloudFormation, K8s manifests): `trivy config <path>` for misconfig, `trivy fs <path>` for dependency CVEs.
 - [ ] CloudTrail/Audit Log existence and completeness is a finding in its own right when absent: `aws cloudtrail describe-trails` returning nothing = no audit trail.
 
+### 6. Posture scanners (baked, run with the scoped read-only credential)
+
+Pick the scanner by the *question*, not by habit — they overlap a lot, and running all four against one account burns time without adding coverage:
+
+| Tool | What it actually answers | Run it when |
+|---|---|---|
+| **prowler** | CIS / OWASP / best-practice compliance, per-service, with a stable check id | You need a *compliance-grade* posture report (CIS AWS Foundations, IAM, S3, KMS) or a repeatable baseline you can diff between engagements. The heavy one. |
+| **scout-suite** | Aggregated, account-wide view — IAM, S3, EC2, Lambda, route tables, security groups, snapshots, in one shot | You want the *fast aggregate* first pass: "what does this account expose across services" before deciding where to look with prowler. No cloud credentials beyond the standard env vars. |
+| **checkov** | IaC misconfig — it reads the *code* (Terraform / CloudFormation / K8s / Serverless / ARM), not the live account | The client shares their IaC repo. This is static: it finds what the *declarations* would create. Pair with trivy config; checkov is the IaC specialist, trivy is the CVE/config generalist. |
+| **pacu** | AWS-specific misconfig probes (S3 policy, IAM, KMS, SNS, route53 …) as targeted module checks | You already have a *hypothesis* from scout/prowler and want to confirm a specific AWS misconfig with a narrow, scriptable check. `pacu --list-modules` to see what is available. |
+
+When they disagree or overlap: prowler and scout-suite both inspect the live account — if they disagree on the same resource, trust the one that shows the exact API response and re-verify by hand before reporting. checkov and trivy both read IaC — checkov is preferred for IaC-specific checks, trivy when the same file also needs dependency CVEs. pacu is the confirmatory layer, not the discovery layer.
+
+Every one of these must be pointed at the **read-only** credential. If the only credential the client can make has write or delete, that itself is the finding — report it and run the scanners in the narrowest mode that still needs no mutation.
+
+Commands (all baked; run read-only, quote the exact output):
+
+```
+# scout-suite — fast aggregate pass (provider is aws; uses the standard AWS_* env vars)
+scout --provider aws
+# prowler — CIS/best-practice posture for a partition+region
+prowler aws --region us-east-1
+# checkov — IaC misconfig against a shared repo path
+checkov -d <iac-path> --framework terraform --framework cloudformation
+# pacu — list modules, then run a targeted check
+pacu --list-modules
+pacu --module-name s3_list_buckets
+```
+
+- No `--version`/version flag is the norm for these CLIs — a clean `usage:` line is the "it runs" evidence; quote it. pacu prints its version on `--version` (after it creates its local sqlite db on first run).
+- Keep the read-only boundary in the report: state which credential scope was used and that no mutation check was run.
+
 ## Evidence standard
 
 Each finding states: cloud provider and region, the exact command and the exact response excerpt (credential values redacted to the last 4 characters), the policy document or ACL that caused it, and the one concrete action the exposure permits. "Public bucket" and "excessive IAM" are separate findings with separate severities. An AccessDenied response is not a finding; it is the baseline against which findings are measured. Never quote a working cloud credential in full — not even to the client.
