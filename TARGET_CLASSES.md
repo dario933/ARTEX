@@ -19,10 +19,10 @@ baked, playbook shipped, parse-tested) or **installed** (tool present, no playbo
 
 | Class | Lane (skills/) | Tools | Status (2026-11-26) |
 |---|---|---|---|
-| Web apps / APIs | api-recon, api-security, web-authz-session | nuclei 89K+ templates, httpx, subfinder, katana, ffuf, dalfox, sqlmap, nikto, whatweb, semgrep | built (no live client run yet) |
-| WordPress | wordpress-recon | 89K Wordfence nuclei templates, nuclei | built (no live client run yet) |
-| BaaS backends (Base44/Supabase/Firebase) | baas-platform-recon | JS-bundle key extraction, PostgREST probes | built (no live client run yet) |
-| TLS / browser-facing config | tls-config-baseline | testssl.sh, nmap ssl scripts | built |
+| Web apps / APIs | api-recon, api-security, web-authz-session | nuclei 89K+ templates, httpx, subfinder, katana, ffuf, dalfox, sqlmap, nikto, whatweb, semgrep | live-run 2026-11-27 (dmeomaha.com, task #4) |
+| WordPress | wordpress-recon | 89K Wordfence nuclei templates, nuclei | live-run 2026-11-27 (dmeomaha.com, task #4) |
+| BaaS backends (Base44/Supabase/Firebase) | baas-platform-recon | JS-bundle key extraction, PostgREST probes | live-run 2026-11-27 (dmeomaha.com, task #4) |
+| TLS / browser-facing config | tls-config-baseline | testssl.sh, nmap ssl scripts | live-run 2026-11-27 (dmeomaha.com, task #4) |
 | LLM jailbreak / prompt injection | (runbook) | garak (vendored), Strix 1.7.1 (scanbox, verified running) | tool-verified; no target run yet |
 | Agent toolchain (MCP servers, tool perms) | (runbook) | agentshield, mcp-shodan (vendored) | installed |
 | Agent playbooks / skill files | skill-audit | SkillSpector, semgrep | built (used on ARTEX's own skills) |
