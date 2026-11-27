@@ -370,6 +370,111 @@ RUN set -eux; \
     secretsdump -h >/dev/null; \
     psexec -h >/dev/null
 
+# New target-class lanes (Dario 2026-11-26 "do all new classes"): cloud-recon,
+# cicd-git-secrets, k8s-cluster-audit, mobile-app-testing, firmware-iot. Every
+# binary is pinned by SHA-256 and downloaded over TLS, same fail-closed amd64
+# policy as the trivy/amass block above.
+# - aws cli v2 bundles its own python and installs to /opt/aws; gcloud rapid
+#   channel tarball pinned to today's hash (the rapid tarball is replaced in
+#   place upstream, so the pin is the only stability guarantee).
+# - gitleaks + trufflehog: secret scanning, trufflehog with live verification
+#   (--only-verified) for the cicd-git-secrets lane.
+# - apktool (jar wrapper) + jadx for the mobile lane; OpenJDK 17 is already in
+#   the image (bbot's gowitness dependency), so no java install here.
+# - helm + kube-hunter for the k8s lane. Deliberately NO kubectl: dl.k8s.io has
+#   retired the kubectl binary (404 for every version incl. v1.31) and the k8s
+#   apt index is unreachable from this network's egress; the lane runs on the
+#   Kubernetes API + kube-hunter, and kubectl is installed per-engagement if a
+#   job needs it.
+# - binwalk is baked from the pinned tag v2.3.4 (commit cddfede795971045d99422bd7a9676c8803ec5ee,
+#   asserted at build time) into /opt/pytools, with a visible 2-file importlib shim applied
+#   in-place at build time — the ONLY diff from upstream (see the python3 -c patch below):
+#   `imp` was removed in Python 3.12, which is this image's python, and binwalk 2.x imports it.
+#   Why 2.3.4: the last Python release; v3 was rewritten in Rust and ships no prebuilt binary
+#   (cargo-install only); PyPI is stuck at the ancient 2.1.0 (broken differently on 3.12);
+#   binwalk.org served unrelated (poisoned) content on 2026-11-26, so GitHub is the only
+#   source we trust. One extra python dep: capstone (disasm module). matplotlib is lazy and
+#   degrades gracefully (entropy graphs disabled) — not baked.
+ARG AWSCLI_SHA256=8998885d7fc32370c50efc2e44746c34b222a03d70015113a5554f98be79165c
+ARG GCLOUD_SHA256=c6fdba4cb1551b0da7c1d744eb0dfaf68b59861238d6a6b5ef6bad1ba596b567
+ARG GITLEAKS_VERSION=8.30.1
+ARG GITLEAKS_SHA256_AMD64=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+ARG TRUFFLEHOG_VERSION=3.100.1
+ARG TRUFFLEHOG_SHA256_AMD64=b2460688116f29ce33f1afe16d14fef3fa3db928e74ba55a6c9fed392c60ad69
+ARG APKTOOL_VERSION=3.0.3
+ARG APKTOOL_SHA256=dbf930b076c6b9be08d57c449cacefc3bdd6b71ebd59b3066fc0e1f5b14f9423
+ARG JADX_VERSION=1.5.7
+ARG JADX_SHA256=1755e4242ade71a077438723689f404079592ec7764a3a0572f98fef94ebcbf3
+ARG HELM_VERSION=3.18.6
+ARG HELM_SHA256=3f43c0aa57243852dd542493a0f54f1396c0bc8ec7296bbb2c01e802010819ce
+ARG KUBEHUNTER_VERSION=0.6.8
+ARG KUBEHUNTER_SHA256=9d86c6ffdaceb42b0ed8cac97d864aa3b3a190ab152c44b2966e31bea4e5e952
+ARG BINWALK_TAG=v2.3.4
+ARG BINWALK_COMMIT=cddfede795971045d99422bd7a9676c8803ec5ee
+RUN set -eux; \
+    test "${TARGETARCH:-amd64}" = "amd64"; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends libmagic1 unzip; \
+    rm -rf /var/lib/apt/lists/*; \
+    fetch_checked() { \
+      url="$1"; want="$2"; out="$3"; \
+      curl -fsSL "$url" -o "/tmp/$out"; \
+      got="$(sha256sum "/tmp/$out" | cut -d' ' -f1)"; \
+      if [ "$want" != "$got" ]; then echo "checksum mismatch for $out: want $want got $got" >&2; exit 1; fi; }; \
+    mkdir -p /tmp/x; \
+    fetch_checked "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" "$AWSCLI_SHA256" awscli.zip; \
+    unzip /tmp/awscli.zip -d /tmp/awsx; \
+    /tmp/awsx/aws/install --bin-dir /usr/local/bin --install-dir /opt/aws --update; \
+    fetch_checked "https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/google-cloud-cli-linux-x86_64.tar.gz" "$GCLOUD_SHA256" gcloud.tar.gz; \
+    tar -xzf /tmp/gcloud.tar.gz -C /opt; \
+    ln -sf /opt/google-cloud-sdk/bin/gcloud /usr/local/bin/gcloud; \
+    fetch_checked "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+      "$GITLEAKS_SHA256_AMD64" gitleaks.tgz; \
+    tar -xzf /tmp/gitleaks.tgz -C /tmp/x gitleaks; \
+    install -m 0755 /tmp/x/gitleaks /usr/local/bin/gitleaks; \
+    fetch_checked "https://github.com/trufflesecurity/trufflehog/releases/download/v${TRUFFLEHOG_VERSION}/trufflehog_${TRUFFLEHOG_VERSION}_linux_amd64.tar.gz" \
+      "$TRUFFLEHOG_SHA256_AMD64" trufflehog.tgz; \
+    tar -xzf /tmp/trufflehog.tgz -C /tmp/x trufflehog; \
+    install -m 0755 /tmp/x/trufflehog /usr/local/bin/trufflehog; \
+    fetch_checked "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar" \
+      "$APKTOOL_SHA256" apktool.jar; \
+    install -m 0644 /tmp/apktool.jar /opt/apktool.jar; \
+    printf '#!/bin/sh\nexec java -jar /opt/apktool.jar "$@"\n' > /usr/local/bin/apktool; \
+    chmod 0755 /usr/local/bin/apktool; \
+    fetch_checked "https://github.com/skylot/jadx/releases/download/v${JADX_VERSION}/jadx-${JADX_VERSION}.zip" \
+      "$JADX_SHA256" jadx.zip; \
+    unzip /tmp/jadx.zip -d /opt/jadx; \
+    ln -sf /opt/jadx/bin/jadx /usr/local/bin/jadx; \
+    fetch_checked "https://get.helm.sh/helm-v${HELM_VERSION}-linux-amd64.tar.gz" "$HELM_SHA256" helm.tgz; \
+    tar -xzf /tmp/helm.tgz -C /tmp/x; \
+    install -m 0755 /tmp/x/linux-amd64/helm /usr/local/bin/helm; \
+    fetch_checked "https://github.com/aquasecurity/kube-hunter/releases/download/v${KUBEHUNTER_VERSION}/kube-hunter-linux-x86_64-refs.tags.v${KUBEHUNTER_VERSION}" \
+      "$KUBEHUNTER_SHA256" kube-hunter; \
+    install -m 0755 /tmp/kube-hunter /usr/local/bin/kube-hunter; \
+    git clone --quiet --depth 1 --branch "${BINWALK_TAG}" https://github.com/ReFirmLabs/binwalk.git /tmp/binwalk; \
+    test "$(git -C /tmp/binwalk rev-parse HEAD)" = "${BINWALK_COMMIT}"; \
+    # Python 3.12 shim: `imp` was removed; replace its only uses (imp.load_source) with importlib.
+    # Two files, three call sites. This is the entire diff from upstream v2.3.4.
+    cd /tmp/binwalk/src/binwalk/core; \
+    sed -i -e '/^[[:space:]]*import imp$/d' -e 's/imp\.load_source(/_imp_load_source(/g' plugin.py module.py; \
+    printf '%s\n' 'import importlib.util' 'def _imp_load_source(name, path):' '    spec = importlib.util.spec_from_file_location(name, path)' '    _m = importlib.util.module_from_spec(spec)' '    spec.loader.exec_module(_m)' '    return _m' '' | cat - plugin.py > .p && mv .p plugin.py; \
+    printf '%s\n' 'import importlib.util' 'def _imp_load_source(name, path):' '    spec = importlib.util.spec_from_file_location(name, path)' '    _m = importlib.util.module_from_spec(spec)' '    spec.loader.exec_module(_m)' '    return _m' '' | cat - module.py > .m && mv .m module.py; \
+    if grep -qE 'import imp$|imp\.load_source' plugin.py module.py; then echo "binwalk imp shim failed" >&2; exit 1; fi; \
+    cd /; \
+    /opt/pytools/bin/pip install --no-cache-dir capstone /tmp/binwalk; \
+    rm -rf /tmp/binwalk; \
+    ln -sf /opt/pytools/bin/binwalk /usr/local/bin/binwalk; \
+    rm -rf /tmp/x /tmp/awsx /tmp/*.zip /tmp/*.tgz /tmp/*.tar.gz /tmp/apktool.jar /tmp/kube-hunter; \
+    aws --version; \
+    gcloud --version | head -1; \
+    gitleaks version; \
+    trufflehog --version; \
+    apktool --version; \
+    jadx --version; \
+    helm version --short; \
+    kube-hunter --help >/dev/null; \
+    binwalk --help
+
 # Preinstall Playwright MCP and CLI (globally) so no network download is needed at runtime.
 # @playwright/mcp: the seeded browser MCP runs the playwright-mcp binary directly.
 # `npx @playwright/mcp` is not used: it queries the npm registry on every start even
