@@ -62,16 +62,55 @@ Version-banner receipts (`--version` / `-h`) pass, but a real end-to-end run exp
 tools that fail at *execution* time. The banner check is necessary, not sufficient — a
 live drill is required before any tool is called "shipped".
 
-1. **wpscan 3.8.28** — the ARTEX WordPress-recon recipe passes `--detection-timeout`,
-   which 3.8.28 does not accept: `Scan Aborted: invalid option: --detection-timeout`
-   (rc=1). 3.8.28's flag is `--detection-mode` (or the flag must be dropped). Fix lives
-   in the `skills/wordpress-recon/SKILL.md` recipe, not the binary. **Unfixed.**
+1. **wpscan 3.8.28** — the defect is **recipe-level, not a one-flag model slip**
+   (corrected from the first write-up, which blamed a hallucinated flag): the
+   `skills/wordpress-recon/SKILL.md` Phase 5 recipe was written against the pre-3.0
+   API. Verified `invalid option` in the baked 3.8.28 for `--useragents` (recipe),
+   `--plugins_vulns` (recipe), `-e …up…` (`up` is not an enumerate specifier; the real
+   set per `wpscan --hh`: `u` user-IDs with ranges, `ap`, `vp`, `vt`, `at`, `t`, `tt`,
+   `cb`, `dbe`, `m`), and `-u/-p` auth (`-u` is the URL flag; auth is
+   `--http-auth user:pass`). The worker followed the stale recipe and additionally
+   hallucinated `--detection-timeout` (3.8.28 has `--detection-mode`),
+   `--max-wp-threads` (not a flag), burning the lane. **Fixed 2026-11-27 (both parts):**
+   (a) Phase 5 rewritten to real 3.8.28 flags with `wpscan --hh` named as the
+   authoritative source; (b) `tools/wpscan` dry-parse guard — the wrapper re-runs the
+   argument list through the binary's own optparse under `--hh` (parse only: no target
+   requests, no vuln API calls, no WPVulnDB update) and fails fast (rc=2) with
+   wpscan's exact error text, so a confabulated flag can never reach a real scan. A
+   same-day peer review (Yoshi/OpenClaw via A2A, lane-work-artex-wpscan-guard)
+   reproduced and fixed three real defects in the first draft, all re-verified:
+   (i) wpscan prints `Scan Aborted: …` to **stdout** — the draft captured stderr only
+   and would have shipped an empty diagnostic; (ii) the `--hh` preflight still honors
+   `--output` and would truncate the caller's output file with 13,951B of help text —
+   the guard now appends `--output /dev/null` (last-wins, verified) and the real run
+   uses the original unmodified args; (iii) the build receipt asserted only a
+   substring a broken state could also emit — it now asserts rc=2 plus the exact
+   `invalid option` line (a missing binstub cannot satisfy that) and the valid case
+   starts with `--url` so it exercises the wrapper's dry-parse branch, not the
+   pass-through. The review also corrected the recipe: `--http-auth` is **HTTP Basic**
+   auth (not a `wp-login.php` app login), a WordPress session goes via
+   `--cookie-string`, and `vp`/`vt` vulnerability data requires `--api-token`
+   (enumeration alone lists versions but does not resolve CVEs). Design note: the
+   first guard draft was a hand-extracted allowlist and false-rejected `-e` (its
+   `OptMultiChoices.new` registration is multi-line and missed the source regex); the
+   dry-parse design is maintenance-free because the validator IS the installed binary
+   — it cannot drift from an upgrade or lose optparse-only aliases (`--ua`, `--rua`,
+   `--stealthy`) that the `--hh` render omits. Verified in-container (12 cases): valid
+   recipe args pass through to a real scan; `--detection-timeout`, `--useragents`,
+   `--plugins_vulns`, `-e up`, `-u/-p` each rejected rc=2 with the exact wpscan error;
+   `--http-auth`/`--cookie-string` pass; user `--output` file untouched by the dry
+   parse; `--` terminator, missing-URL, `@file` and negative-number tokens handled by
+   optparse; `--version`/`--hh` pass through.
 2. **ZAP 2.17.0 via `zap-cli`** — ZAP's default main proxy binds **8080**, and the ARTEX
    Go server in the same container already owns **8080** → `Failed to start the main
    proxy: java.net.BindException Address already in use` (rc≠0) on *every* ZAP scan run
-   in-container. Deterministic, 100%-reproducible (clean repro on example.com). The
-   `tools/zap-cli` shim must override ZAP's proxy port (or run headless with a free port)
-   before any in-container ZAP scan can complete. **Unfixed.**
+   in-container. Deterministic, 100%-reproducible (clean repro on example.com). **Fixed
+   2026-11-27:** `tools/zap-cli` now auto-picks a free TCP port at invocation
+   (`free_port()`, bound then released) and passes it to ZAP via
+   `-config proxy.port=<free>` in the `-cmd` path; verified live in-container —
+   `zap-cli -t https://example.com --scan-type baseline` completed (rc=0, "Writing
+   results"). **Rebuild pending** (fix currently `docker cp`'d into the live container
+   only; `artex:local` rebuild + swap is the release step).
 
 Working in the same drill (real output, not just banners): testssl.sh (full TLS report),
 nmap (port sweep: 80/443/2052-2087 Cloudflare proxy + nginx), dig, bbot (passive subs),

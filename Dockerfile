@@ -506,6 +506,7 @@ ARG ZAP_SHA256=94c8f767b1c2e94f0db66b3ae56514d5e3f5a728ee1b6c798e0c8fe2d61fbff0
 # The zap-cli shim (repo tools/zap-cli) is installed into /usr/local/bin by the
 # RUN below; it must be in the tree before that layer.
 COPY tools/zap-cli /app/tools/zap-cli
+COPY tools/wpscan /app/tools/wpscan
 RUN set -eux; \
     fetch_checked() { \
       url="$1"; want="$2"; out="$3"; \
@@ -539,6 +540,14 @@ RUN set -eux; \
     fetch_checked "https://rubygems.org/downloads/wpscan-${WPSCAN_GEM_VERSION}.gem" \
       "$WPSCAN_GEM_SHA256" wpscan.gem; \
     gem install --no-document /tmp/wpscan.gem; \
+    # wpscan flag guard (tools/wpscan): dry-parses every invocation against the \
+    # binary's own optparse before any scan. The real gem binstub is preserved \
+    # under /usr/local/lib/wpscan/wpscan-real; the guard replaces \
+    # /usr/local/bin/wpscan and execs it after the dry parse passes. Fail-closed: \
+    # a flag the installed wpscan rejects cannot reach a real scan. \
+    mkdir -p /usr/local/lib/wpscan; \
+    mv /usr/local/bin/wpscan /usr/local/lib/wpscan/wpscan-real; \
+    install -m 0755 /app/tools/wpscan /usr/local/bin/wpscan; \
     # --- ZAP 2.17.0 standalone (runs on the image's Java 17) --- \
     fetch_checked "https://github.com/zaproxy/zaproxy/releases/download/v${ZAP_VERSION}/ZAP_${ZAP_VERSION}_Crossplatform.zip" \
       "$ZAP_SHA256" zap.zip; \
@@ -557,6 +566,22 @@ RUN set -eux; \
     scout -v 2>&1 | grep -qE "Scout Suite ${SCOUTSUITE_VERSION}"; \
     pacu --version 2>&1 | grep -qE "Pacu ${PACU_VERSION}"; \
     wpscan --version 2>&1 | grep -qiE "Version ${WPSCAN_GEM_VERSION}"; \
+    # wpscan guard is live and fail-closed. Two receipts, each asserts what the
+    # guard actually guarantees — not a substring a broken state could also emit.
+    # (1) Bogus flag: must be rejected rc=2 with the EXACT invalid-option line. A
+    #     missing binstub also exits 2 but emits no such line, so it fails here.
+    # (2) Valid args: first arg is --url (NOT --hh) so this exercises the wrapper's
+    #     dry-parse branch, not the pass-through; it must NOT be rejected (no rc=2,
+    #     no guard line). The real run then fails to reach 127.0.0.1:1 — that is
+    #     expected and proves the guard let a valid invocation through to wpscan.
+    gout=$(wpscan --url http://127.0.0.1:1 --totally-bogus-flag 2>&1); grc=$?; \
+    if [ "$grc" != "2" ] || ! printf '%s\n' "$gout" | grep -q "invalid option: --totally-bogus-flag"; then \
+      echo "wpscan guard: FAIL - bogus flag not rejected rc=2 with exact diagnostic (got rc=$grc)"; exit 1; fi; \
+    echo "wpscan guard: rejects a bogus flag (rc=2, exact diagnostic)"; \
+    gout=$(wpscan --url http://127.0.0.1:1 -e u1-10,ap --request-timeout 2 2>&1); grc=$?; \
+    if [ "$grc" = "2" ] || printf '%s\n' "$gout" | grep -q "wpscan-guard"; then \
+      echo "wpscan guard: FAIL - valid args rejected (rc=$grc)"; exit 1; fi; \
+    echo "wpscan guard: valid args pass the dry parse (real run rc=$grc)"; \
     timeout 180 zap.sh -h 2>&1 | grep -qE "zap.sh \[Options\]"; \
     zap-cli 2>&1 | grep -qE "target.*required"; \
     echo "CSA bake: prowler smbmap bloodhound-python checkov scout pacu wpscan zap.sh zap-cli all answer"

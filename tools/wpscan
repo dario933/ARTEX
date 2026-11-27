@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# wpscan flag guard — dry-parse before scan (ARTEX, 2026-11-27).
+#
+# Root cause (2026-11-27 live drill, task #5 against inboxguards.com): the
+# worker reached wpscan with flags the binary itself rejects — a hallucinated
+# `--detection-timeout` plus stale pre-3.0 flags from the recipe (`--useragents`,
+# `--plugins_vulns`, `-e …up…`, `-u/-p` auth). wpscan aborted after gem boot,
+# which is fail-closed but slow, non-self-correcting, and burned the lane.
+#
+# This wrapper pre-validates the argument list with the binary's OWN parser:
+# `wpscan --hh <args>` runs optparse over every option and exits before any
+# scan — no target requests, no vulnerability API calls, no WPVulnDB update.
+# The dry parse DOES still load the config, run parser callbacks, and honor
+# `--output` (it would truncate the user's output file with help text), so the
+# guard appends `--output /dev/null` (last-wins, verified) and protects
+# /dev/null only; the user's real `--output` is untouched and the real run
+# uses the original, unmodified argument list.
+#
+# If the dry parse fails, we fail fast (rc=2) with wpscan's own error text.
+# Note: wpscan prints "Scan Aborted: …" to STDOUT, not stderr — both streams
+# are therefore captured; a peer review (Yoshi, OpenClaw, 2026-11-27) caught
+# the first draft discarding stdout and shipping an empty diagnostic.
+#
+# Design: maintenance-free by construction. The validator IS the installed
+# binary, so the guard cannot drift from a wpscan upgrade and cannot
+# false-reject an optparse-registered flag the `--hh` render omits (aliases
+# like -e, -P, --ua, --rua, --stealthy). A hand-extracted allowlist draft was
+# tried first and false-rejected `-e` (its OptMultiChoices registration is
+# multi-line); that failure mode is impossible here. Cost: one extra ~0.5 s
+# gem boot per invocation — acceptable for recon.
+set -u
+REAL=/usr/local/lib/wpscan/wpscan-real
+
+if [ ! -f "$REAL" ]; then
+  echo "wpscan-guard: fail-closed — real binstub missing at $REAL" >&2
+  exit 2
+fi
+
+# Pass-through: help/version/empty args go straight to the real binary
+# (also keeps the build-time `wpscan --version` receipt a single run).
+case "${1:-}" in
+  ""|-h|--help|--hh|--version)
+    exec "$REAL" "$@"
+    ;;
+esac
+
+# Dry parse: --hh parses every option and exits before scanning. Both streams
+# captured (error text lands on stdout; keep stderr for parser crashes).
+out=$("$REAL" --hh "$@" --output /dev/null 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ]; then
+  {
+    printf '%s\n' "$out" | grep -E "Aborted|invalid|Incorrect|missing argument"
+    printf '%s\n' "$out" | tail -5
+  } | sort -u | head -8 >&2
+  echo "wpscan-guard: refusing to scan — wpscan rejected the arguments (see above)." >&2
+  echo "wpscan-guard: list the real flags with: wpscan --hh" >&2
+  exit 2
+fi
+
+# Dry parse clean: run for real with the ORIGINAL arguments (no /dev/null
+# override), preserving the caller's --output and every value exactly.
+exec "$REAL" "$@"

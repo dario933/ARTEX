@@ -5,6 +5,12 @@
 #   --port N (default 8090)  --format xml|json|html (default xml)  --output FILE
 #   anything else is appended verbatim to the underlying ZAP invocation.
 # ZAP 2.17.0 stable runs on the image's Java 17 (weekly D-2026-11-25 needs Java 21).
+#
+# NOTE (live-drill defect, 2026-11-27 task #5): ZAP's default *main proxy* binds 8080,
+# and the ARTEX Go server in this same container already owns 8080 -> BindException on
+# every in-container ZAP scan. So for the non-daemon (-cmd) path we always push a free
+# port to ZAP's proxy via -config proxy.port=<free>; the operator-supplied --port only
+# governs the daemon REST API and is left untouched.
 set -euo pipefail
 ZAP=/opt/zap/ZAP_2.17.0/zap.sh
 
@@ -28,6 +34,13 @@ done
 TOKEN_ARGS=()
 [ -n "$API_KEY" ] && TOKEN_ARGS=(-authtoken "$API_KEY")
 
+# Pick a free TCP port for ZAP's internal main proxy (avoids the 8080 collision with
+# the ARTEX server). Only used on the non-daemon (-cmd) path. python3 ships in the image.
+free_port() {
+  python3 -c 'import socket; s=socket.socket(); s.bind(("",0)); print(s.getsockname()[1]); s.close()'
+}
+ZAP_PROXY_ARGS=()
+
 if [ "$DAEMON" = "true" ]; then
   # Headless ZAP with REST API on 127.0.0.1:PORT (-t target kept in EXTRA if passed)
   exec "$ZAP" -daemon -port "$PORT" "${TOKEN_ARGS[@]}" "${EXTRA[@]}"
@@ -35,27 +48,30 @@ fi
 
 [ -n "$TARGET" ] || { echo "zap-cli: -t/--target is required (or --daemon true)" >&2; exit 2; }
 
+# The -cmd (non-daemon) path starts ZAP's main proxy; push it to a free port.
+ZAP_PROXY_ARGS=(-config "proxy.port=$(free_port)")
+
 case "$SCAN_TYPE" in
   baseline)
     OUT="${OUTPUT:-/tmp/zap-baseline-$(date +%s).xml}"
     # Quick scan: spider + passive findings, no active attacks.
-    exec "$ZAP" -cmd -quickurl "$TARGET" -quickout "$OUT" "${EXTRA[@]}"
+    exec "$ZAP" -cmd -quickurl "$TARGET" -quickout "$OUT" "${ZAP_PROXY_ARGS[@]}" "${TOKEN_ARGS[@]}" "${EXTRA[@]}"
     ;;
   full)
     case "$FORMAT" in
       json) OUT="${OUTPUT:-/tmp/zap-full-$(date +%s).json}";
-            exec "$ZAP" -cmd -t "$TARGET" -J "$OUT" "${EXTRA[@]}" ;;
+            exec "$ZAP" -cmd -t "$TARGET" -J "$OUT" "${ZAP_PROXY_ARGS[@]}" "${TOKEN_ARGS[@]}" "${EXTRA[@]}" ;;
       html) OUT="${OUTPUT:-/tmp/zap-full-$(date +%s).html}";
-            exec "$ZAP" -cmd -t "$TARGET" -r "$OUT" "${EXTRA[@]}" ;;
+            exec "$ZAP" -cmd -t "$TARGET" -r "$OUT" "${ZAP_PROXY_ARGS[@]}" "${TOKEN_ARGS[@]}" "${EXTRA[@]}" ;;
       *)    OUT="${OUTPUT:-/tmp/zap-full-$(date +%s).json}";
-            exec "$ZAP" -cmd -t "$TARGET" -J "$OUT" "${EXTRA[@]}" ;;
+            exec "$ZAP" -cmd -t "$TARGET" -J "$OUT" "${ZAP_PROXY_ARGS[@]}" "${TOKEN_ARGS[@]}" "${EXTRA[@]}" ;;
     esac
     ;;
   api)
     # Full scan of the (API) target; same engine as 'full' — kept as a distinct
     # lane because the fork contract offers it.
-    OUT="${OUTPUT:-/tmp/zap-api-$(date +%s).json}";
-    exec "$ZAP" -cmd -t "$TARGET" -J "$OUT" "${EXTRA[@]}"
+    OUT="${OUTPUT:-/tmp/zap-api-$(date +%s).json}"
+    exec "$ZAP" -cmd -t "$TARGET" -J "$OUT" "${ZAP_PROXY_ARGS[@]}" "${TOKEN_ARGS[@]}" "${EXTRA[@]}"
     ;;
   *) echo "zap-cli: unknown --scan-type '$SCAN_TYPE' (baseline|full|api)" >&2; exit 2;;
 esac

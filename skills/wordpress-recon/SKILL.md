@@ -65,21 +65,34 @@ Each is an independent finding; none may be used to attempt login or privilege e
 wpscan is the purpose-built WordPress scanner (baked, `wpscan --version` → 3.8.28).
 Use it alongside nuclei wordfence: nuclei wordfence gives you CVE mapping from
 fingerprinted versions; wpscan actively probes for unauthenticated vulns, enumerates
-users and plugins, and can check for known exploitable plugin/theme issues.
+users and plugins, and can check for known exploitable plugin/theme issues. The
+baked wrapper dry-parses your arguments against the binary's OWN parser before any
+scan, so a flag 3.8.28 does not accept is rejected immediately with wpscan's exact
+error text — correct it from that message, don't guess flags.
 
-- Enumerate users and content (read-only, no auth):
+- Enumerate users and content (read-only, no auth). 3.8.28 enumerate specifiers
+  (authoritative list: `wpscan --hh`): `u` user IDs (range, e.g. `u1-10`), `ap` all
+  plugins, `vp` vulnerable plugins, `vt`/`at`/`t` themes, `tt` timthumbs, `cb` config
+  backups, `dbe` db exports, `m` media (range):
   ```
-  wpscan --url <target> -e u,up,vt --useragents "Mozilla/5.0 (X11; Linux x86_64)"
+  wpscan --url <target> -e u1-10,ap,vt --request-timeout 30 --max-scan-duration 600
   ```
-  `-e u` = users, `-e up` = plugins (with versions), `-e vt` = themes.
-- Check specific plugin/theme versions against the WPVulnDB (network needed at runtime;
-  wpscan ships the checker, the DB is pulled live):
-  ```
-  wpscan --url <target> --plugins_vulns
-  ```
-- If you have **authorized** credentials (operator-provided, in scope):
-  `wpscan --url <target> -u <user> -p <pass>` unlocks the authenticated checks.
-  Without credentials, stop at the unauthenticated enumeration.
+- Plugin/theme vulnerability checks are part of the `vp`/`vt` enumeration above,
+  but the **vulnerability data (CVE cross-reference) is pulled live from the
+  WPVulnDB and requires a token**: add `--api-token <TOKEN>` (or set
+  `WPSCAN_API_TOKEN`). Without a token, `vp`/`vt` list the plugin/theme and its
+  version but will not resolve the CVE — in that case rely on the nuclei wordfence
+  CVE mapping for the vuln claim. 3.8.28 has **no** separate `--plugins_vulns` flag
+  — do not add one.
+- Auth: be precise about what each flag does.
+  - `--http-auth <user>:<pass>` sets **HTTP Basic** auth on every request. It is for
+    sites behind a Basic-auth challenge — it is **not** a WordPress `wp-login.php`
+    application login and does not by itself unlock admin-panel checks.
+  - A **logged-in WordPress session** is done with `--cookie-string '<session
+    cookies>'` (copied from an operator-authorized, in-scope session). That is what
+    actually unlocks the authenticated scan surface.
+  - `-u`/`-p` are **not** auth flags in 3.8.28 (`-u` is the URL flag; there is no
+    `-p`). Use the two forms above.
 - Boundary: wpscan's default is a *light* passive+active probe. Do **not** run
   `--attack` or wordlist-based brute force — that is out of scope for recon. If an
   authenticated or brute-force check is genuinely required, it needs its own scope
