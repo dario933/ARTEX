@@ -503,6 +503,9 @@ ARG WPSCAN_GEM_SHA256=d076ce46cc1839579fa915e520ddcbd1368e576e069b55e64f6056e55f
 # newest stable tag and runs on 17. Standalone zip, no bundled JRE — uses system Java.
 ARG ZAP_VERSION=2.17.0
 ARG ZAP_SHA256=94c8f767b1c2e94f0db66b3ae56514d5e3f5a728ee1b6c798e0c8fe2d61fbff0
+# The zap-cli shim (repo tools/zap-cli) is installed into /usr/local/bin by the
+# RUN below; it must be in the tree before that layer.
+COPY tools/zap-cli /app/tools/zap-cli
 RUN set -eux; \
     fetch_checked() { \
       url="$1"; want="$2"; out="$3"; \
@@ -542,6 +545,9 @@ RUN set -eux; \
     mkdir -p /opt/zap; \
     unzip -q /tmp/zap.zip -d /opt/zap; \
     ln -sf "/opt/zap/ZAP_${ZAP_VERSION}/zap.sh" /usr/local/bin/zap.sh; \
+    # zap-cli: tracked shim (repo tools/zap-cli) speaking the fork's zap tool
+    # contract (-t/--scan-type/--api-key/--daemon/--port/--format/--output).
+    install -m 0755 /app/tools/zap-cli /usr/local/bin/zap-cli; \
     rm -f /tmp/zap.zip /tmp/wpscan.gem; \
     # --- build-time version receipts: fail the build if any of the 8 is silent --- \
     prowler --version 2>&1 | grep -qE "^Prowler [0-9]"; \
@@ -552,7 +558,8 @@ RUN set -eux; \
     pacu --version 2>&1 | grep -qE "Pacu ${PACU_VERSION}"; \
     wpscan --version 2>&1 | grep -qiE "Version ${WPSCAN_GEM_VERSION}"; \
     timeout 180 zap.sh -h 2>&1 | grep -qE "zap.sh \[Options\]"; \
-    echo "CSA bake: prowler smbmap bloodhound-python checkov scout pacu wpscan zap.sh all answer"
+    zap-cli 2>&1 | grep -qE "target.*required"; \
+    echo "CSA bake: prowler smbmap bloodhound-python checkov scout pacu wpscan zap.sh zap-cli all answer"
 
 # Preinstall Playwright MCP and CLI (globally) so no network download is needed at runtime.
 # @playwright/mcp: the seeded browser MCP runs the playwright-mcp binary directly.

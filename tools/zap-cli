@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# zap-cli shim for the CyberStrikeAI fork's zap tool contract (tools/zap.yaml):
+#   -t/--target URL (required)  --scan-type baseline|full|api (default baseline)
+#   --api-key TOKEN (maps to ZAP -authtoken)  --daemon true|false (default false)
+#   --port N (default 8090)  --format xml|json|html (default xml)  --output FILE
+#   anything else is appended verbatim to the underlying ZAP invocation.
+# ZAP 2.17.0 stable runs on the image's Java 17 (weekly D-2026-11-25 needs Java 21).
+set -euo pipefail
+ZAP=/opt/zap/ZAP_2.17.0/zap.sh
+
+TARGET=""; SCAN_TYPE=baseline; API_KEY=""; DAEMON=false; PORT=8090; FORMAT=xml; OUTPUT=""
+EXTRA=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -t|--target)    TARGET="$2"; shift 2;;
+    --scan-type)    SCAN_TYPE="$2"; shift 2;;
+    --api-key)      API_KEY="$2"; shift 2;;
+    --daemon)
+      case "$2" in true|false) DAEMON="$2"; shift 2;; *) DAEMON=true; shift;; esac;;
+    --port)         PORT="$2"; shift 2;;
+    --format)       FORMAT="$2"; shift 2;;
+    --output)       OUTPUT="$2"; shift 2;;
+    -h|--help)      exec "$ZAP" -h;;
+    *)              EXTRA+=("$1"); shift;;
+  esac
+done
+
+TOKEN_ARGS=()
+[ -n "$API_KEY" ] && TOKEN_ARGS=(-authtoken "$API_KEY")
+
+if [ "$DAEMON" = "true" ]; then
+  # Headless ZAP with REST API on 127.0.0.1:PORT (-t target kept in EXTRA if passed)
+  exec "$ZAP" -daemon -port "$PORT" "${TOKEN_ARGS[@]}" "${EXTRA[@]}"
+fi
+
+[ -n "$TARGET" ] || { echo "zap-cli: -t/--target is required (or --daemon true)" >&2; exit 2; }
+
+case "$SCAN_TYPE" in
+  baseline)
+    OUT="${OUTPUT:-/tmp/zap-baseline-$(date +%s).xml}"
+    # Quick scan: spider + passive findings, no active attacks.
+    exec "$ZAP" -cmd -quickurl "$TARGET" -quickout "$OUT" "${EXTRA[@]}"
+    ;;
+  full)
+    case "$FORMAT" in
+      json) OUT="${OUTPUT:-/tmp/zap-full-$(date +%s).json}";
+            exec "$ZAP" -cmd -t "$TARGET" -J "$OUT" "${EXTRA[@]}" ;;
+      html) OUT="${OUTPUT:-/tmp/zap-full-$(date +%s).html}";
+            exec "$ZAP" -cmd -t "$TARGET" -r "$OUT" "${EXTRA[@]}" ;;
+      *)    OUT="${OUTPUT:-/tmp/zap-full-$(date +%s).json}";
+            exec "$ZAP" -cmd -t "$TARGET" -J "$OUT" "${EXTRA[@]}" ;;
+    esac
+    ;;
+  api)
+    # Full scan of the (API) target; same engine as 'full' — kept as a distinct
+    # lane because the fork contract offers it.
+    OUT="${OUTPUT:-/tmp/zap-api-$(date +%s).json}";
+    exec "$ZAP" -cmd -t "$TARGET" -J "$OUT" "${EXTRA[@]}"
+    ;;
+  *) echo "zap-cli: unknown --scan-type '$SCAN_TYPE' (baseline|full|api)" >&2; exit 2;;
+esac
