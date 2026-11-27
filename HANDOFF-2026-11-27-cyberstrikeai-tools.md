@@ -112,13 +112,15 @@ runtime, and the SQLite/React stack. Dario approved the merge: "yes do it".
 ## Verification gates for "done"
 
 - [x] `TARGET_CLASSES.md` 4 rows flipped (commit `0882ad9`)
-- [x] New image `sha256:179e9eb7be53dfffb91ed1ae501ddf4723fadd02134a2cdc5d0bf9aeec53a7b7`
-      (manifest `7866b565…`); every new tool prints a real version in-container on the
-      rebuilt image (2026-11-27):
+- [x] New image (final, incl. zap-cli shim fix) `sha256:b1b031196aa86b68a55720252945287a71e5da1332968208e6fdc6683438ffc9`
+      (manifest `b1b03119…`; supersedes `7866b565…`/`179e9eb7…`); every new tool prints a real version
+      in the LIVE container on the final image (verified 2026-11-27, `/api/health` → `{"ok":true}`):
       `prowler` → "Prowler 5.52.0" · `checkov -v` → "3.4.11" · `scout -v` →
-      "Scout Suite 5.14.0" · `pacu --version` → "Pacu 1.7.0" · `smbmap` pip show →
-      "Version: 1.10.8" · `bloodhound-python -h` → usage · `wpscan --version` →
-      "Version 3.8.28" · `zap.sh -h` → "Usage: zap.sh [Options]" on Java 17.0.21.1.
+      "Scout Suite 5.14.0" · `pacu --version` → "Pacu 1.7.0" · `smbmap -h` → usage ·
+      `bloodhound-python -h` → usage · `wpscan --version` → "Current Version: 3.8.28" ·
+      `zap.sh -h` → "Usage:" on Java 17 · `zap-cli` (no args) → "-t/--target is required".
+      `zap-cli` = tracked shim at `tools/zap-cli` (commit `e2f49ea`) mapping the fork's `zap.yaml`
+      contract onto ZAP 2.17.0.
       Responder absent (documented known gap).
 - [x] Skill parse gate PASS: `go test ./... -run Shipped` →
       "PASS: TestShippedSkillsParseCleanly (0.00s) / ok github.com/Autumn-27/artex/server"
