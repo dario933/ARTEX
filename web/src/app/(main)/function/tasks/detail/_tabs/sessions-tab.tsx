@@ -841,6 +841,27 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
     };
   }, [taskId]);
 
+  // Auto-reconcile a stale main-agent busy flag. The status poll is authoritative, but
+  // a turn whose stream was killed (e.g. a backend/container restart mid-turn) can leave
+  // the running flag stuck: the composer then swallows every send until a reload. If the
+  // flag claims running while every loaded main segment's transcript is already settled
+  // (last record is a result/error), the turn demonstrably finished server-side — pin the
+  // flag false. If any segment still shows a pending record, a turn really is in flight:
+  // leave the flag alone (the next poll or the terminal record settles it).
+  React.useEffect(() => {
+    if (mainChatRunning !== true) return;
+    let anyPending = false;
+    let anySettled = false;
+    for (const m of mainSegs) {
+      const items = store[mainSessionKey(m.seq)]?.items ?? [];
+      const last = items[items.length - 1];
+      if (!last) continue;
+      if (last.kind === "result" || (last.kind === "text" && last.is_error)) anySettled = true;
+      else anyPending = true;
+    }
+    if (anySettled && !anyPending) setMainChatRunning(false);
+  }, [mainChatRunning, mainSegs, store]);
+
   React.useEffect(() => {
     let alive = true;
     const load = () =>
@@ -1515,7 +1536,21 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
     const text = input.trim();
     const atts = attachments;
     if (side.handleCommand(text, () => setInput(""))) return;
-    if ((!text && atts.length === 0) || sending || mainBusy) return;
+    if (!text && atts.length === 0) return;
+    if (sending || mainBusy) {
+      // Never die silently (a blocked send used to vanish: no bubble, no toast,
+      // input left as-is). A turn in flight — or a stale busy flag after a stream
+      // was killed (e.g. a backend restart) — now tells the user and offers Stop;
+      // the 2s status poll clears a stale flag, and a reload always does.
+      toast.error(
+        t("The main agent is still processing the previous message. Use Stop — or reload the page if no turn is actually running."),
+        {
+          id: "main-busy-blocked",
+          action: { label: t("Stop"), onClick: () => stop() },
+        },
+      );
+      return;
+    }
     // No optimistic echo: the backend persists+broadcasts the human turn before it
     // returns, so it streams back over SSE (worker="mainagent") with its real DB
     // seq — the transcript renders it from server data like every other step. Clear
@@ -1542,7 +1577,13 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
     const intentId = active.intent_id;
     const message = workerMessage.trim();
     if (side.handleCommand(message, () => setWorkerMessage(""))) return;
-    if (!intentId || active.inherited || active.status !== "paused" || workerMessageSending || !message) return;
+    if (!message) return;
+    if (workerMessageSending) return;
+    if (!intentId || active.inherited || active.status !== "paused") {
+      // Same silent-death fix as send(): explain why nothing happened.
+      toast.error(t("This worker only accepts messages while it is paused."), { id: "worker-not-paused" });
+      return;
+    }
     if (workerMessageCharCount(message) > MAX_WORKER_MESSAGE_CHARS) {
       toast.error(t("Messages cannot exceed {count} characters", { count: MAX_WORKER_MESSAGE_CHARS }));
       return;
