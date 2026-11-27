@@ -55,3 +55,28 @@ tools as ARTEX's own.
 - `zap.sh -h` → prints full option set (exit 0)
 
 Final in-container receipts on the rebuilt image: see the merge commit / build log.
+
+## Live-drill defects (2026-11-27, task #5 against inboxguards.com, owner-authorized)
+
+Version-banner receipts (`--version` / `-h`) pass, but a real end-to-end run exposed two
+tools that fail at *execution* time. The banner check is necessary, not sufficient — a
+live drill is required before any tool is called "shipped".
+
+1. **wpscan 3.8.28** — the ARTEX WordPress-recon recipe passes `--detection-timeout`,
+   which 3.8.28 does not accept: `Scan Aborted: invalid option: --detection-timeout`
+   (rc=1). 3.8.28's flag is `--detection-mode` (or the flag must be dropped). Fix lives
+   in the `skills/wordpress-recon/SKILL.md` recipe, not the binary. **Unfixed.**
+2. **ZAP 2.17.0 via `zap-cli`** — ZAP's default main proxy binds **8080**, and the ARTEX
+   Go server in the same container already owns **8080** → `Failed to start the main
+   proxy: java.net.BindException Address already in use` (rc≠0) on *every* ZAP scan run
+   in-container. Deterministic, 100%-reproducible (clean repro on example.com). The
+   `tools/zap-cli` shim must override ZAP's proxy port (or run headless with a free port)
+   before any in-container ZAP scan can complete. **Unfixed.**
+
+Working in the same drill (real output, not just banners): testssl.sh (full TLS report),
+nmap (port sweep: 80/443/2052-2087 Cloudflare proxy + nginx), dig, bbot (passive subs),
+curl/httpx. Findings produced: 4 low-severity (HSTS incomplete, no CSP, robots.txt
+surface disclosure, DMARC quarantine-not-reject).
+
+Cloud/AD tools (prowler, scout-suite, checkov, pacu, smbmap, bloodhound-python) were
+**N/A** for this target (no cloud creds / no AD in scope) — recorded, not run.
