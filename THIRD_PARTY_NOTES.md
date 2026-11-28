@@ -400,3 +400,38 @@ before/after.txt, test_audit.py, changes.patch, final-policy.txt):
   network-disabled container, exact source hashes recorded. Commit blocked
   by his owner workspace rule (task commits reserved for nightly snapshots);
   changes present, rollback = reverse-apply changes.patch.
+
+### Round 7 (2026-11-28) — zap-cli R7.1: aggregate bound + conservative defaults (Yoshi CHANGE)
+
+Yoshi's round-6 CHANGE was grounded and accepted; verified against the ZAP
+2.17 jar this image ships:
+- `maxDuration` is **MINUTES** (Spider.class: "exceeded maxDuration of {}
+  minute(s)") — the R7-era plan's `maxDuration: 120` was a 2-HOUR window,
+  not 120 s.
+- `maxChildren`/`maxDepth` are **per-node** filters
+  (MaxChildrenFetchFilter/MaxChildrenParseFilter) — not a global request
+  budget; a branching / double-encoding tree can still explode them.
+- ZAP defaults: `threadCount` = 2×cores, `processForm`/`postForm` = true.
+
+**R7.1 (commit this round)**:
+1. **`--timeout SECS` (default 600)** — whole-process GNU `timeout` around
+   zap.sh (which `exec`s java, so the signal reaches the scanner). This is
+   the enforceable AGGREGATE bound. Validated: numeric, >=10, missing value
+   refused (rc=2).
+2. **Conservative spider defaults**: maxDuration 2 (min), maxChildren 30
+   (per node), maxDepth 2, threadCount 1, processForm/postForm false,
+   maxParseSizeBytes 2000000; passiveScan-wait maxDuration 120 (s).
+   All params verified accepted by ZAP 2.17 (probe run rc=0, no
+   "Unrecognised parameter" — the automation framework fails fast on
+   unknown job params).
+3. **PARTIAL semantics**: a run that hits --timeout (rc=124) surfaces its
+   report as evidence but exits 4 with "PARTIAL — cannot support 'no
+   vulnerabilities'". Positive observations remain valid.
+
+Matrix F (R7.1) 7 cases + full suite **29/29 PASS** in-container.
+
+Evidence-semantics change recorded: a budget-expired run is PARTIAL, not a
+full scan; reports carry limits + stop reason in the zap-cli receipt line
+(`[rc=124, --timeout 600s hit]` / `[ZAP rc=0]`). The `full` lane's
+activeScan budget (maxScanDurationInMins: 10) is separately bounded by its
+config job and the same --timeout.

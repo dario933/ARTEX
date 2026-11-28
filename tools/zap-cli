@@ -70,15 +70,29 @@ ZAP=/opt/zap/ZAP_2.17.0/zap.sh
 die() { echo "zap-cli: $*" >&2; exit 2; }
 
 TARGET=""; SCAN_TYPE=baseline; ZAPKVAL=""; DAEMON=false; PORT=8090; FORMAT=xml; OUTPUT=""
-# R7 (Yoshi round-5 + 2026-11-28 live re-run): the spider is bounded by
-# maxChildren, not just maxDuration. A target that emits double-encoded URL
-# variants (verified live: inboxguards.com produced %2525255... forms) makes
-# maxDuration alone fetch an unbounded set in its window, so passiveScan-wait
-# then churns a 19 GB store for 30+ min — an unbounded slow stress-test on the
-# production target (the matrix only used dead hosts, so it never saw this).
-# maxChildren caps children FETCHED (and thus the passive work + store); the
-# operator can raise it for deeper passive coverage.
-MAX_CHILDREN=200
+# R7.1 (Yoshi round-6 CHANGE, 2026-11-28): per-node spider params alone are NOT
+# an aggregate budget. Grounded against the ZAP 2.17 jar this image ships:
+#   - maxDuration is MINUTES (Spider.class logs "exceeded maxDuration of {}
+#     minute(s)") — the old 120 was a 2-hour window, not 120 s.
+#   - maxChildren/maxDepth are PER-NODE filters (MaxChildrenFetch/ParseFilter),
+#     so a branching or double-encoding tree can still explode them.
+#   - threadCount defaults to 2x cores; processForm/postForm default true.
+# So the guarantee is a WHOLE-PROCESS wall-clock --timeout (GNU timeout, which
+# zap.sh execs into, so it kills the scanner itself), plus conservative
+# per-node defaults below. A run that hits --timeout is PARTIAL (rc=4): it may
+# still carry a valid report, but it cannot support "no vulnerabilities".
+MAX_CHILDREN=30
+MAX_DEPTH=2
+THREAD_COUNT=1
+PROCESS_FORM=false
+POST_FORM=false
+SPIDER_MAX_DURATION=2   # minutes
+PASSIVE_MAX_DURATION=120  # seconds
+# --timeout: the enforceable AGGREGATE bound (whole process, wall clock).
+# 600 s default = 10 min; covers spider(<=2min) + passive(<=2min) + report with
+# headroom, and hard-caps any runaway (the 19 GB / 30+ min incident is a
+# PARTIAL + rc=4 now, not an unbounded run).
+TIMEOUT=600
 # (v3 note: value checks are explicit `[ $# -ge 2 ] || die` — the v2 form
 #  `${2:$(die ...)}` ran die in a SUBSHELL, so its `exit 2` never stopped the
 #  parent and the empty value was assigned anyway; caught by the round-2
@@ -94,16 +108,19 @@ while [ $# -gt 0 ]; do
     --format)      [ $# -ge 2 ] || die "--format requires a value"; FORMAT="$2"; shift 2;;
     --output)      [ $# -ge 2 ] || die "--output requires a value"; OUTPUT="$2"; shift 2;;
     --max-children) [ $# -ge 2 ] || die "--max-children requires a value"; MAX_CHILDREN="$2"; shift 2;;
+    --timeout)      [ $# -ge 2 ] || die "--timeout requires a value"; TIMEOUT="$2"; shift 2;;
     -h|--help)
-      echo "zap-cli: -t/--target URL  --scan-type baseline|full|api  [--daemon true|false] [--port N] [--format xml|json|html] [--output FILE] [--api-key KEY] [--max-children N]"
+      echo "zap-cli: -t/--target URL  --scan-type baseline|full|api  [--daemon true|false] [--port N] [--format xml|json|html] [--output FILE] [--api-key KEY] [--max-children N] [--timeout SECS]"
       echo "  baseline = passive recon (spider+passive+report). full = +activeScan (10-min budget). api = loopback REST daemon."
-      echo "  --max-children: cap on spider children fetched (default 200); bounds passive work + store on URL-explosion targets."
+      echo "  --max-children: PER-NODE spider child cap (default 30; ZAP applies it per tree node, not globally)."
+      echo "  --timeout: whole-process wall-clock cap in seconds (default 600). This is the AGGREGATE bound;"
+      echo "    a run that hits it is PARTIAL (rc=4) — it may carry a report but cannot support 'no vulnerabilities'."
       echo "  --api-key: *** lane only (X-ZAP-API-Key header; safe reads work keyless). Unknown args are refused (fail-closed)."
       exit 0;;
     *)
       # v3 (Yoshi #8): NO passthrough. Extra args could reinject active
       # execution (e.g. -quickurl) or replace the plan (-autorun). Refuse.
-      die "unknown option '$1' — not forwarded (fail-closed); contract flags are: -t/--target --scan-type --api-key --daemon --port --format --output --max-children"
+      die "unknown option '$1' — not forwarded (fail-closed); contract flags are: -t/--target --scan-type --api-key --daemon --port --format --output --max-children --timeout"
       ;;
   esac
 done
@@ -111,6 +128,8 @@ done
 case "$PORT" in ''|*[!0-9]*) die "--port must be a number (got '$PORT')";; esac
 case "$MAX_CHILDREN" in ''|*[!0-9]*) die "--max-children must be a number (got '$MAX_CHILDREN')";; esac
 [ "$MAX_CHILDREN" -ge 1 ] || die "--max-children must be >= 1 (got '$MAX_CHILDREN')"
+case "$TIMEOUT" in ''|*[!0-9]*) die "--timeout must be a number (got '$TIMEOUT')";; esac
+[ "$TIMEOUT" -ge 10 ] || die "--timeout must be >= 10 (got '$TIMEOUT')"
 
 WORKDIR="$(mktemp -d /tmp/zapplan-XXXXXX)"
 trap 'rm -rf "$WORKDIR"' EXIT
@@ -199,11 +218,21 @@ PLAN="$WORKDIR/plan.yaml"
   echo "jobs:"
   echo "  - type: spider"
   echo "    parameters:"
-  echo "      maxDuration: 120"
-  # R7: bound children fetched, not just wall time (see MAX_CHILDREN note).
+  # R7.1: conservative per-node defaults (maxDuration is MINUTES in ZAP 2.17 —
+  # verified against Spider.class). The whole-process --timeout below is the
+  # AGGREGATE bound; these keep the spider small and single-threaded on
+  # branching / double-encoding trees.
+  echo "      maxDuration: $SPIDER_MAX_DURATION"
   echo "      maxChildren: $MAX_CHILDREN"
+  echo "      maxDepth: $MAX_DEPTH"
+  echo "      threadCount: $THREAD_COUNT"
+  echo "      processForm: $PROCESS_FORM"
+  echo "      postForm: $POST_FORM"
+  echo "      maxParseSizeBytes: 2000000"
   if [ -n "$ACTIVE_JOB" ]; then printf '%s\n' "$ACTIVE_JOB"; fi
   echo "  - type: passiveScan-wait"
+  echo "    parameters:"
+  echo "      maxDuration: $PASSIVE_MAX_DURATION"
   echo "  - type: report"
   echo "    parameters:"
   echo "      reportDir: $REPORTDIR"
@@ -211,13 +240,26 @@ PLAN="$WORKDIR/plan.yaml"
 } > "$PLAN"
 
 ZAP_RC=0
-"$ZAP" -cmd -silent -notel -dir "$ZAP_HOME" \
+ZAP_TIMEOUT=false
+# R7.1: wrap the whole ZAP process in GNU `timeout` (zap.sh execs into java, so
+# the signal reaches the scanner itself). This is the AGGREGATE bound —
+# per-node spider params alone are not one. A timeout => PARTIAL (rc=4).
+timeout "$TIMEOUT" "$ZAP" -cmd -silent -notel -dir "$ZAP_HOME" \
   -config "proxy.port=$(free_port)" -autorun "$PLAN" || ZAP_RC=$?
+[ "$ZAP_RC" -eq 124 ] && ZAP_TIMEOUT=true
 
 # --- GATE 1: ZAP rc (failOnError:true => 0 means every job completed) ---
+# R7.1 PARTIAL: hitting --timeout means the scan did NOT run to completion.
+# If a valid report still exists we surface it (below) but label it PARTIAL and
+# exit non-zero, because a budget-expired run cannot support "no vulnerabilities".
 if [ "$ZAP_RC" -ne 0 ]; then
-  echo "zap-cli: FAIL — ZAP rc=$ZAP_RC with failOnError:true; a job failed or the plan aborted (scan unverified)" >&2
-  exit 4
+  if [ "$ZAP_TIMEOUT" = true ]; then
+    # fall through to the report gates; they may still yield a partial receipt
+    echo "zap-cli: NOTE — whole-process --timeout ${TIMEOUT}s hit; any report is PARTIAL (scan did not complete)" >&2
+  else
+    echo "zap-cli: FAIL — ZAP rc=$ZAP_RC with failOnError:true; a job failed or the plan aborted (scan unverified)" >&2
+    exit 4
+  fi
 fi
 
 # --- GATE 2: report exists in the per-run private dir (non-empty) ---
@@ -281,6 +323,15 @@ if [ "$TPL" = "traditional-html" ]; then
   if [ -d "$ASSET_DIR" ]; then
     cp -r "$ASSET_DIR/." "$OUTDIR/" 2>/dev/null || echo "zap-cli: warning: could not copy HTML report assets" >&2
   fi
+fi
+
+# R7.1 PARTIAL: surface the (possibly incomplete) report as evidence, but the
+# run is non-zero — a budget-expired scan cannot support "no vulnerabilities".
+if [ "$ZAP_TIMEOUT" = true ]; then
+  mv "$RECEIVED" "$OUT"
+  echo "zap-cli: PARTIAL report written: $OUT ($(stat -c%s "$OUT") bytes) [rc=124, --timeout ${TIMEOUT}s hit, host=$THEHOST]"
+  echo "zap-cli: PARTIAL — the scan did not complete within --timeout ${TIMEOUT}s. Positive findings are valid observations; this run cannot support 'no vulnerabilities'. Raise --timeout for a full run." >&2
+  exit 4
 fi
 
 mv "$RECEIVED" "$OUT"
