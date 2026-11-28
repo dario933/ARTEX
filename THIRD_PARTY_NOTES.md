@@ -435,3 +435,24 @@ full scan; reports carry limits + stop reason in the zap-cli receipt line
 (`[rc=124, --timeout 600s hit]` / `[ZAP rc=0]`). The `full` lane's
 activeScan budget (maxScanDurationInMins: 10) is separately bounded by its
 config job and the same --timeout.
+
+### R7.1 live receipt (inboxguards.com, 2026-11-28, final)
+
+Final bounded live lane through the real `zap-cli` (R7.1 defaults, --timeout
+600) on the target that previously ran unbounded 30+ min to a 19 GB store:
+
+    Job spider set maxDuration=2 maxChildren=30 maxDepth=2 threadCount=1
+              processForm=false postForm=false maxParseSizeBytes=2000000
+    Job spider found 307 URLs -> finished 00:01:00
+    Job passiveScan-wait finished 00:00:01
+    Automation plan succeeded!
+    zap-cli: report written: .../lane-report.xml (720238 bytes)
+              [ZAP rc=0, failOnError, host=inboxguards.com]
+    rc=0  elapsed=73s
+
+720 KB report vs the 19 GB unbounded store; 11 passive findings (0 High /
+0 Critical — CSP family x5, Cross-Domain Misconfig, SRI Missing, Cross-Domain
+JS, X-Content-Type-Options, Suspicious Comments, Cache-control). A COMPLETE
+run (spider finished within budget), not PARTIAL. The aggregate --timeout
+bound + conservative per-node defaults are verified live on the production
+target.
