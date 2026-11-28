@@ -339,3 +339,64 @@ All three reproduced against the installed parser before fixing:
   neutralization.
 - Yoshi r5 acknowledgment: explicit `--update` passthrough is correct; no
   additional refusal needed; containment guarantee is preflight-only.
+
+### Round 6 (2026-11-28, live re-run) — zap-cli R7 spider bound
+
+The first live re-run on inboxguards.com exposed a defect the dead-host
+matrix structurally cannot see: the baseline plan set `maxDuration: 120` but
+NO `maxChildren`. On a target that emits double-encoded URL variants
+(observed live: `https://inboxguards.com/%2525255...`), the spider burst-
+captures an unbounded URL set in its window (5,967 URLs DISCOVERED even in a
+`maxChildren:30` probe) and `passiveScan-wait` then churns the store for 30+
+min at ~1.7 MB/s — a **19 GB session store** on a production target. An
+unbounded slow stress-test dressed as "passive recon" — it violated the
+drill's no-DoS rule by construction. Stopped at 30 min; the bounded probe
+(`maxChildren:30`, `maxDuration:60`) finished in 110 s with a 1 GB store and
+a valid 19 MB report.
+
+**Fix (R7)**: `--max-children N` flag (default 200, validated >=1, refused
+non-numeric/missing) threaded into the spider job. Bounded by children
+FETCHED, not wall time. Matrix F section: default in plan, override threaded,
+invalid/zero/missing-value refused (rc=2).
+
+### Live re-run receipts (inboxguards.com, 2026-11-28, post image-swap)
+
+- **wpscan lane**: rc=4 "The remote website is up, but does not seem to be
+  running WordPress" — conclusive: inboxguards.com is NOT a WordPress site.
+  Guard passthrough clean (no false refusal; `--enumerate vp vt` accepted).
+- **ZAP lane (bounded probe, maxChildren:30/maxDuration:60)**: rc=0,
+  `Automation plan succeeded!`, report
+  `2026-11-28-ZAP-Report-inboxguards.com.xml` (19 MB, `<site host=
+  "inboxguards.com">` — v4 XML gate content). 11 distinct findings, 0 High/
+  0 Critical (passive only): CSP family (no CSP header, wildcard directive,
+  script-src/style-src unsafe-inline, no-fallback directive — all Medium/
+  High-confidence, 5 instances each), Cross-Domain Misconfiguration
+  (Medium/Medium), SRI Attribute Missing (Medium/High), Cross-Domain JS
+  Inclusion (Low), X-Content-Type-Options Missing (Low, 4), Suspicious
+  Comments (Info, 21,870 instances — the URL-variant volume is visible here),
+  Re-examine Cache-control (Info).
+- **zap-cli v4+R7 matrix: 27/27 PASS** (22 original + 5 R7), fixture
+  `http://127.0.0.1:18110/` restored in-container (rebuild had wiped it;
+  B-lanes are fixture-bound, not tool regressions).
+- Image `artex:local` rebuilt from `a7e5475` (sha256:b4a6f24d…), swapped,
+  md5-matched repo→image for both tools; server `/api/health` ok, `/api/
+  ready` true, 5 tasks (1 done / 4 timeout — pre-existing), no live runs.
+
+### Yoshi self-evolution (2026-11-28, lane-work-yoshi-self-evolution)
+
+Dario: "evolve Yoshi too." Bounded one-pass self-audit on his own autonomy
+tools (no Hermes files touched). Findings + receipts in his workspace:
+`~/.openclaw/workspace/operations/self-audit-20261128/` (REPORT.md,
+before/after.txt, test_audit.py, changes.patch, final-policy.txt):
+- `autonomy/prune_receipts.py`: negative retention limits accepted → now
+  argparse `type=non_negative_int`, rc=2 (verified live: `--keep-days -3`
+  → rc=2 diagnostic).
+- `autonomy/memory_search_scope_hook.py`: invalid-JSON fallback counted
+  regex citation fragments (comments/truncation could fabricate hit counts)
+  → fallback removed; unknown unless structured parse succeeds.
+- Design questions answered: pruning requires EXPLICIT `ok: true` success
+  witness (`{}` now kept — fail-closed); hook scope/ranking labeled
+  CONFIGURED/ASSUMED, not backend-derived. Final: 10/10 tests in
+  network-disabled container, exact source hashes recorded. Commit blocked
+  by his owner workspace rule (task commits reserved for nightly snapshots);
+  changes present, rollback = reverse-apply changes.patch.

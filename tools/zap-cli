@@ -70,6 +70,15 @@ ZAP=/opt/zap/ZAP_2.17.0/zap.sh
 die() { echo "zap-cli: $*" >&2; exit 2; }
 
 TARGET=""; SCAN_TYPE=baseline; ZAPKVAL=""; DAEMON=false; PORT=8090; FORMAT=xml; OUTPUT=""
+# R7 (Yoshi round-5 + 2026-11-28 live re-run): the spider is bounded by
+# maxChildren, not just maxDuration. A target that emits double-encoded URL
+# variants (verified live: inboxguards.com produced %2525255... forms) makes
+# maxDuration alone fetch an unbounded set in its window, so passiveScan-wait
+# then churns a 19 GB store for 30+ min — an unbounded slow stress-test on the
+# production target (the matrix only used dead hosts, so it never saw this).
+# maxChildren caps children FETCHED (and thus the passive work + store); the
+# operator can raise it for deeper passive coverage.
+MAX_CHILDREN=200
 # (v3 note: value checks are explicit `[ $# -ge 2 ] || die` — the v2 form
 #  `${2:$(die ...)}` ran die in a SUBSHELL, so its `exit 2` never stopped the
 #  parent and the empty value was assigned anyway; caught by the round-2
@@ -84,20 +93,24 @@ while [ $# -gt 0 ]; do
     --port)        [ $# -ge 2 ] || die "--port requires a value"; PORT="$2"; shift 2;;
     --format)      [ $# -ge 2 ] || die "--format requires a value"; FORMAT="$2"; shift 2;;
     --output)      [ $# -ge 2 ] || die "--output requires a value"; OUTPUT="$2"; shift 2;;
+    --max-children) [ $# -ge 2 ] || die "--max-children requires a value"; MAX_CHILDREN="$2"; shift 2;;
     -h|--help)
-      echo "zap-cli: -t/--target URL  --scan-type baseline|full|api  [--daemon true|false] [--port N] [--format xml|json|html] [--output FILE] [--api-key KEY]"
+      echo "zap-cli: -t/--target URL  --scan-type baseline|full|api  [--daemon true|false] [--port N] [--format xml|json|html] [--output FILE] [--api-key KEY] [--max-children N]"
       echo "  baseline = passive recon (spider+passive+report). full = +activeScan (10-min budget). api = loopback REST daemon."
-      echo "  --api-key: api/daemon lane only (X-ZAP-API-Key header; safe reads work keyless). Unknown args are refused (fail-closed)."
+      echo "  --max-children: cap on spider children fetched (default 200); bounds passive work + store on URL-explosion targets."
+      echo "  --api-key: *** lane only (X-ZAP-API-Key header; safe reads work keyless). Unknown args are refused (fail-closed)."
       exit 0;;
     *)
       # v3 (Yoshi #8): NO passthrough. Extra args could reinject active
       # execution (e.g. -quickurl) or replace the plan (-autorun). Refuse.
-      die "unknown option '$1' — not forwarded (fail-closed); contract flags are: -t/--target --scan-type --api-key --daemon --port --format --output"
+      die "unknown option '$1' — not forwarded (fail-closed); contract flags are: -t/--target --scan-type --api-key --daemon --port --format --output --max-children"
       ;;
   esac
 done
 
 case "$PORT" in ''|*[!0-9]*) die "--port must be a number (got '$PORT')";; esac
+case "$MAX_CHILDREN" in ''|*[!0-9]*) die "--max-children must be a number (got '$MAX_CHILDREN')";; esac
+[ "$MAX_CHILDREN" -ge 1 ] || die "--max-children must be >= 1 (got '$MAX_CHILDREN')"
 
 WORKDIR="$(mktemp -d /tmp/zapplan-XXXXXX)"
 trap 'rm -rf "$WORKDIR"' EXIT
@@ -187,6 +200,8 @@ PLAN="$WORKDIR/plan.yaml"
   echo "  - type: spider"
   echo "    parameters:"
   echo "      maxDuration: 120"
+  # R7: bound children fetched, not just wall time (see MAX_CHILDREN note).
+  echo "      maxChildren: $MAX_CHILDREN"
   if [ -n "$ACTIVE_JOB" ]; then printf '%s\n' "$ACTIVE_JOB"; fi
   echo "  - type: passiveScan-wait"
   echo "  - type: report"
