@@ -1,63 +1,245 @@
 #!/usr/bin/env bash
-# wpscan flag guard — dry-parse before scan (ARTEX, 2026-11-27).
+# wpscan guard v9c (2026-11-28 deep audit, round 5 — Yoshi r5: `--` terminator,
+# required-short value drop, long-value consumption)
 #
-# Root cause (2026-11-27 live drill, task #5 against inboxguards.com): the
-# worker reached wpscan with flags the binary itself rejects — a hallucinated
-# `--detection-timeout` plus stale pre-3.0 flags from the recipe (`--useragents`,
-# `--plugins_vulns`, `-e …up…`, `-u/-p` auth). wpscan aborted after gem boot,
-# which is fail-closed but slow, non-self-correcting, and burned the lane.
+# Preflight = the REAL binary on a dead loopback host, in the CALLER'S REAL CWD
+# (relative, ./ and ../ inputs resolve exactly like the real run) with a temp
+# HOME, and a REWRITTEN argv built by a consumption-model walker that mirrors
+# the real parser (OptParse, verified in-container):
+#   - required-value options consume the NEXT TOKEN UNCONDITIONALLY — even a
+#     dash-prefixed token or `--` itself (`--throttle --` -> value "--", rc=1;
+#     `-t --output x` -> value "--output", rc=1).
+#   - optional-value options ([OPTS] in --hh, e.g. -e/--enumerate) consume the
+#     next token ONLY if it does NOT start with '-' (`-e --output x` leaves
+#     --output a real option; `--enumerate foo` consumes foo).
+#   - `--` ends option parsing: everything after is positional.
+# Containment edits (the ONLY changes to the user's argv):
+#   (a) every --url value -> dead host (http://127.0.0.1:1);
+#   (b) non-empty path-write values (--output/-o, --cookie-jar, --cache-dir)
+#       swapped IN PLACE to temp targets (keeps per-occurrence validation
+#       honest: unwritable user path -> rc=1, same as the real run);
+#   (c) 4 containment flags inserted at the LAST OPTION POSITION — right before
+#       the first `--` if the user used one, else appended at the end:
+#       --output $T/out --cookie-jar $T/cj --cache-dir $T/cc --proxy $DEAD
+#       (command-line last-wins: overrides CWD .wpscan/scan.yml and any user
+#       --proxy; appending AFTER a user `--` would make them positionals and
+#       the CWD config would win — that was r5-1).
+# The dead --proxy funnels ALL preflight egress through loopback: the target
+# (already dead), auto/--update DB fetch (data.wpscan.org), --api-token, and
+# any user --proxy. Real run (after pass-through) = EXACT original argv,
+# caller's CWD/HOME, no rewrites.
 #
-# This wrapper pre-validates the argument list with the binary's OWN parser:
-# `wpscan --hh <args>` runs optparse over every option and exits before any
-# scan — no target requests, no vulnerability API calls, no WPVulnDB update.
-# The dry parse DOES still load the config, run parser callbacks, and honor
-# `--output` (it would truncate the user's output file with help text), so the
-# guard appends `--output /dev/null` (last-wins, verified) and protects
-# /dev/null only; the user's real `--output` is untouched and the real run
-# uses the original, unmodified argument list.
-#
-# If the dry parse fails, we fail fast (rc=2) with wpscan's own error text.
-# Note: wpscan prints "Scan Aborted: …" to STDOUT, not stderr — both streams
-# are therefore captured; a peer review (Yoshi, OpenClaw, 2026-11-27) caught
-# the first draft discarding stdout and shipping an empty diagnostic.
-#
-# Design: maintenance-free by construction. The validator IS the installed
-# binary, so the guard cannot drift from a wpscan upgrade and cannot
-# false-reject an optparse-registered flag the `--hh` render omits (aliases
-# like -e, -P, --ua, --rua, --stealthy). A hand-extracted allowlist draft was
-# tried first and false-rejected `-e` (its OptMultiChoices registration is
-# multi-line); that failure mode is impossible here. Cost: one extra ~0.5 s
-# gem boot per invocation — acceptable for recon.
-set -u
+# Gate (exit codes from cms_scanner-0.15.0/exit_code.rb):
+#   preflight rc in {0,3,4} -> pass original argv through unchanged;
+#   rc=1 (CLI_OPTION_ERROR) or other -> refuse, exit 2, print full preflight
+#   stderr. rc 3 = value error the real run reproduces exactly (e.g.
+#   --output= empty).
+set -euo pipefail
+
 REAL=/usr/local/lib/wpscan/wpscan-real
+DEAD=http://127.0.0.1:1
 
-if [ ! -f "$REAL" ]; then
-  echo "wpscan-guard: fail-closed — real binstub missing at $REAL" >&2
-  exit 2
-fi
-
-# Pass-through: help/version/empty args go straight to the real binary
-# (also keeps the build-time `wpscan --version` receipt a single run).
+# Passthrough for non-scan invocations (nothing to validate, no network).
 case "${1:-}" in
-  ""|-h|--help|--hh|--version)
-    exec "$REAL" "$@"
-    ;;
+  --version|-V|--hh|--help|--usage) exec "$REAL" "$@";;
+esac
+if [ $# -eq 0 ]; then exec "$REAL" "$@"; fi
+
+TMP="$(mktemp -d /tmp/wpscan-v9-XXXXXX)"
+trap 'rm -rf "$TMP"' EXIT
+mkdir -p "$TMP/home"
+touch "$TMP/out" "$TMP/cj"
+mkdir -p "$TMP/cc"
+
+# --- value-taking table, parsed from `--hh` at runtime (never hardcoded) ---
+# VL/VS = value-taking longs/shorts; LO/SO = the OPTIONAL-value subset.
+# Config-free: in a configured CWD wpscan routes --hh output into the
+# configured output file and leaves stdout empty (v8 regression).
+( cd "$TMP" && env HOME="$TMP/home" "$REAL" --hh ) > "$TMP/hh" 2>/dev/null || true
+VL=""; VS=""; LO=""; SO=""
+while IFS= read -r line; do
+  line="${line#"${line%%[![:space:]]*}"}"
+  [[ "$line" == -* ]] || continue
+  optpart="${line%%[[:space:]][[:space:]]*}"
+  valflag=0; optional=0; names=()
+  for f in $optpart; do
+    if [[ "$f" == -* ]]; then
+      IFS=',' read -ra parts <<< "$f"
+      for p in "${parts[@]}"; do
+        p="${p#"${p%%[![:space:]]*}"}"; p="${p%"${p##*[![:space:]]}"}"
+        [ -n "$p" ] && names+=("$p")
+      done
+    else
+      valflag=1
+      case "$f" in '['*']'*) optional=1;; esac
+    fi
+  done
+  [ "$valflag" = 1 ] || continue
+  for nme in "${names[@]}"; do
+    case "$nme" in
+      --*)
+        VL="$VL ${nme#--}"
+        [ "$optional" = 1 ] && LO="$LO ${nme#--}"
+        ;;
+      -?)
+        l="${nme:1:1}"
+        case "$VS" in *"$l"*) ;; *) VS+="$l";; esac
+        [ "$optional" = 1 ] && SO="$SO$l"
+        ;;
+    esac
+  done
+done < "$TMP/hh"
+
+is_val_long()  { case " $VL " in *" $1 "*) return 0;; *) return 1;; esac; }
+is_req_long()  { is_val_long "$1" || return 1; case " $LO " in *" $1 "*) return 1;; *) return 0;; esac; }
+is_val_short() { case "$VS" in *"$1"*) return 0;; *) return 1;; esac; }
+is_req_short() { is_val_short "$1" || return 1; case "$SO" in *"$1"*) return 1;; *) return 0;; esac; }
+
+# --- dangling required-value tail: refuse (real run aborts rc=1, no network)
+last="${@: -1}"
+case "$last" in
+  --*=*) :;;                                    # attached value: complete
+  --*)
+    base="${last#--}"
+    if [ -n "$base" ] && is_req_long "$base"; then
+      echo "wpscan-guard: refusing to scan — '${last}' requires a value (it is the last argument); the real binary aborts with rc=1 before the scan." >&2
+      exit 2
+    fi;;
+  -?*)
+    rest="${last#-}"
+    while [ -n "$rest" ]; do
+      c="${rest:0:1}"
+      if is_val_short "$c"; then
+        if [ -z "${rest:1}" ] && is_req_short "$c"; then
+          echo "wpscan-guard: refusing to scan — '${last}' ends in a value-requiring short (it is the last argument); the real binary aborts with rc=1 before the scan." >&2
+          exit 2
+        fi
+        break
+      fi
+      rest="${rest:1}"
+    done;;
 esac
 
-# Dry parse: --hh parses every option and exits before scanning. Both streams
-# captured (error text lands on stdout; keep stderr for parser crashes).
-out=$("$REAL" --hh "$@" --output /dev/null 2>&1)
-rc=$?
-if [ "$rc" -ne 0 ]; then
-  {
-    printf '%s\n' "$out" | grep -E "Aborted|invalid|Incorrect|missing argument"
-    printf '%s\n' "$out" | tail -5
-  } | sort -u | head -8 >&2
-  echo "wpscan-guard: refusing to scan — wpscan rejected the arguments (see above)." >&2
-  echo "wpscan-guard: list the real flags with: wpscan --hh" >&2
+# --- rebuild argv: consumption-model walker (mirrors the real parser) ---
+ORIG=("$@")
+ARGS=()
+i=0; n=${#ORIG[@]}
+ddash=0; inserted=0
+plong=""; pre=""   # pending: long name (plong) or short bundle prefix (pre)
+
+add_containment() {
+  ARGS+=(--output "$TMP/out" --cookie-jar "$TMP/cj" --cache-dir "$TMP/cc" --proxy "$DEAD")
+  inserted=1
+}
+
+while [ "$i" -lt "$n" ]; do
+  tok="${ORIG[$i]}"
+  if [ -n "$plong" ]; then
+    # a required/optional-value long is waiting for its value
+    name="${plong}"; plong=""
+    case "$name" in
+      output)
+        if [ -n "$tok" ]; then ARGS+=(--output "$TMP/out"); else ARGS+=(--output "$tok"); fi;;
+      cookie-jar)
+        if [ -n "$tok" ]; then ARGS+=(--cookie-jar "$TMP/cj"); else ARGS+=(--cookie-jar "$tok"); fi;;
+      cache-dir)
+        if [ -n "$tok" ]; then ARGS+=(--cache-dir "$TMP/cc"); else ARGS+=(--cache-dir "$tok"); fi;;
+      url) ARGS+=(--url "$DEAD");;
+      *) ARGS+=(--"$name" "$tok");;
+    esac
+    i=$((i+1)); continue
+  fi
+  if [ -n "$pre" ]; then
+    # a value-requiring short is waiting for its separate value — consumed
+    # UNCONDITIONALLY (even a dash token or `--`; verified: -t --output x ->
+    # value "--output", rc=1; -t -- x -> value "--", rc=1).
+    c="${pre#-}"; pre=""
+    case "$c" in
+      o) if [ -n "$tok" ]; then ARGS+=(-o "$TMP/out"); else ARGS+=(-o "$tok"); fi;;
+      *) ARGS+=("-$c" "$tok");;
+    esac
+    i=$((i+1)); continue
+  fi
+  if [ "$ddash" = 1 ]; then
+    ARGS+=("$tok"); i=$((i+1)); continue
+  fi
+  case "$tok" in
+    --)
+      if [ "$inserted" = 0 ]; then add_containment; fi
+      ddash=1
+      ARGS+=("$tok");;
+    --*=*)
+      case "$tok" in
+        --output=*|--cookie-jar=*)
+          v="${tok#*=}"
+          if [ -n "$v" ]; then
+            case "$tok" in --output=*) ARGS+=(--output "$TMP/out");; *) ARGS+=(--cookie-jar "$TMP/cj");; esac
+          else ARGS+=("$tok"); fi;;
+        --cache-dir=*)
+          v="${tok#*=}"
+          if [ -n "$v" ]; then ARGS+=(--cache-dir "$TMP/cc"); else ARGS+=("$tok"); fi;;
+        --url=*) ARGS+=(--url "$DEAD");;
+        *) ARGS+=("$tok");;
+      esac;;
+    --*)
+      base="${tok#--}"
+      if [ -z "$base" ]; then ARGS+=("$tok");
+      elif is_val_long "$base"; then
+        if is_req_long "$base"; then
+          plong="$base"          # pending branch emits flag + consumes value
+        else
+          # optional-value long: consume next only if not dash-prefixed
+          if [ $((i+1)) -lt "$n" ] && [[ "${ORIG[$((i+1))]}" != -* ]]; then
+            ARGS+=(--"$base" "${ORIG[$((i+1))]}"); i=$((i+1))
+          else
+            ARGS+=(--"$base")
+          fi
+        fi
+      else
+        ARGS+=(--"$base")
+      fi;;
+    -?*)
+      rest="${tok#-}"; pre=""; done_=0
+      while [ -n "$rest" ] && [ "$done_" = 0 ]; do
+        c="${rest:0:1}"
+        if is_val_short "$c"; then
+          val="${rest:1}"
+          if [ -n "$val" ]; then
+            # attached value: swap -o's, pass others verbatim
+            case "$c" in
+              o) ARGS+=(-o "$TMP/out");;
+              *) ARGS+=("-${rest}");;
+            esac
+          else
+            if is_req_short "$c"; then
+              pre="-$c"          # separate value: pending
+            else
+              ARGS+=("-$c")      # optional short, no value
+            fi
+          fi
+          done_=1
+        else
+          ARGS+=("-$c")          # non-value short: verbatim, keep scanning
+          rest="${rest:1}"
+        fi
+      done;;
+    *)
+      ARGS+=("$tok");;           # positional: verbatim (wpscan 3.x requires --url)
+  esac
+  i=$((i+1))
+done
+if [ "$inserted" = 0 ]; then add_containment; fi
+
+prc=0
+( env HOME="$TMP/home" "$REAL" "${ARGS[@]}" ) > "$TMP/pre" 2>&1 || prc=$?
+
+if [ "$prc" -eq 0 ] || [ "$prc" -eq 3 ] || [ "$prc" -eq 4 ]; then
+  # Parse-clean (or a value error the real run reproduces exactly): pass the
+  # EXACT original argv through to the real binary in the caller's CWD/HOME.
+  set +e; "$REAL" "$@"; rc=$?; set -e; exit "$rc"
+else
+  # The real scan would abort with this diagnostic. Fail closed BEFORE network.
+  cat "$TMP/pre" >&2
+  echo "wpscan-guard: refusing to scan — wpscan rejected the arguments (preflight rc=$prc); list real flags with: wpscan --hh" >&2
   exit 2
 fi
-
-# Dry parse clean: run for real with the ORIGINAL arguments (no /dev/null
-# override), preserving the caller's --output and every value exactly.
-exec "$REAL" "$@"

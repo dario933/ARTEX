@@ -68,7 +68,11 @@ fingerprinted versions; wpscan actively probes for unauthenticated vulns, enumer
 users and plugins, and can check for known exploitable plugin/theme issues. The
 baked wrapper dry-parses your arguments against the binary's OWN parser before any
 scan, so a flag 3.8.28 does not accept is rejected immediately with wpscan's exact
-error text — correct it from that message, don't guess flags.
+error text — correct it from that message, don't guess flags. Guard v7 (2026-11-28):
+the preflight neutralizes every path-writing option (`-o`/`--output` in all token
+forms, `--cookie-jar`, `--cache-dir`) to `/dev/null` and runs under a throwaway
+HOME/CWD, so the preflight stage alone can never create or modify your report file;
+on a clean parse the real binary runs with your unmodified argv, HOME and CWD.
 
 - Enumerate users and content (read-only, no auth). 3.8.28 enumerate specifiers
   (authoritative list: `wpscan --hh`): `u` user IDs (range, e.g. `u1-10`), `ap` all
@@ -91,8 +95,10 @@ error text — correct it from that message, don't guess flags.
   - A **logged-in WordPress session** is done with `--cookie-string '<session
     cookies>'` (copied from an operator-authorized, in-scope session). That is what
     actually unlocks the authenticated scan surface.
-  - `-u`/`-p` are **not** auth flags in 3.8.28 (`-u` is the URL flag; there is no
-    `-p`). Use the two forms above.
+  - `-u`/`-p` are **not** auth flags in 3.8.28 — and `-u` is **not any flag**:
+    there is no short form for the URL (`--url` is the only URL flag; the real
+    binary rejects `-u` with "invalid option", and the guard's dry parse rejects
+    it before any network), and there is no `-p`. Use the two forms above.
 - Boundary: wpscan's default is a *light* passive+active probe. Do **not** run
   `--attack` or wordlist-based brute force — that is out of scope for recon. If an
   authenticated or brute-force check is genuinely required, it needs its own scope

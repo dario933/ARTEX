@@ -119,3 +119,223 @@ surface disclosure, DMARC quarantine-not-reject).
 
 Cloud/AD tools (prowler, scout-suite, checkov, pacu, smbmap, bloodhound-python) were
 **N/A** for this target (no cloud creds / no AD in scope) — recorded, not run.
+
+## Deep audit + rewrite rounds (2026-11-27/28, Dario: "full deep audit all, look for any issues, errors, bugs, logic")
+
+Full audit of `tools/wpscan`, `tools/zap-cli`, `Dockerfile`, both SKILL.md playbooks,
+run in-container (python 3.12.16 / ruby 3.1.2 / java 17). Everything below was
+re-verified against the container, not the source text.
+
+### wpscan guard: v4 → v7
+
+- **v5 line-72 glob bug**: an unquoted dash-token test glob-expanded against the CWD
+  (created stray `-foo` files in `/app`). Fixed with a `case()` pattern (case patterns
+  never pathname-expand).
+- **v6 indirect-expansion bug (critical)**: `${!i}` while `i` held array *indices*
+  performed indirect lookup and resolved `$0`/`$1`… instead of argv elements — 9
+  matrix failures. Fixed by direct indexing `${ORIG[$i]}`. Lesson: `${!i}` is only for
+  indirect variable-name lookup.
+- **Q4 oracle disproof**: appending `--output /dev/null` changes optparse
+  value-consumption (the real binary's last-wins is not byte-equivalent to an append
+  when earlier args are malformed). The guard therefore does **value-swap in place**
+  on a copied argv; the real run `exec`s the original argv untouched (P-INTACT).
+- **Round-2 (Yoshi merge review W1–W4), all verified in-container:**
+  - **W1 HOME leak** — the `HOME=$TMP_HOME` env prefix on the preflight persisted
+    into the real exec (and into later shell state). v7 scopes the temp HOME to the
+    preflight subshell only.
+  - **W2 bundled-value gaps** — `-voFILE` (short+value in one token), `--output
+    -dashval`, `--output=path` were missed by the v6 token walker. v7 handles all
+    three forms.
+  - **W4 cj/cc file creation** — `--cookie-jar`/`--cache-dir` with explicit paths
+    created files/dirs even under the temp HOME. v7 neutralizes both to pre-created
+    temp targets (wpscan validates `--cookie-jar` as an existing file and
+    `--cache-dir` as an existing dir, so `/dev/null` is not usable — verified
+    rc=2/4 vs rc=4).
+  - **W3** (`--output=` equals form): safe direction, no fix needed.
+- **Round-3 (this window), found by the v7 matrix:**
+  - **Bundle-walker rewrite**: the v7 first draft walked short bundles char-by-char
+    assuming only `-o` took a value; the real 3.8.28 has value shorts `o f t e` and
+    the *first* value short in a bundle consumes the rest of the bundle (empirically
+    verified: `-vo/dev/null` → invalid option `o` with value `/dev/null`). The
+    neutralizer now mirrors that rule, so `-fo /tmp/x` (format value, not output) is
+    no longer mis-swapped, while `-fo/tmp/x` still neutralizes the output path.
+    The full short inventory for 3.8.28: `h v o f t e` — only `o` writes a path.
+  - **Preflight rc contract**: real no-args wpscan exits 1 (usage), so the guard's
+    pass-through rc for no-args is 1, not 0 (matrix expectation corrected; the guard
+    itself was right).
+  - **Test-design fix**: matrix cases that assert "guard refused to write" must not
+    also have the real run legitimately write the same file — expected failures
+    moved to a network-failing argv (dead host).
+- **`-u` is not a flag in 3.8.28** (`Scan Aborted: invalid option: -u`); the only URL
+  flag is `--url`. The skill was corrected (line 94 `-u` → `--url`, Phase 5 intro
+  aligned to v7's dry-parse behavior).
+- **wpscan v7 final behavior**: temp-HOME-scoped, CWD-locked preflight against the
+  real binary's own optparse (`--hh`), full path-flag neutralization (short/long,
+  bundled, equals, dash-value forms), full real-binary diagnostic on refusal,
+  `exec` of the untouched original argv on rc=0, exit 2 otherwise. 26/26 matrix PASS
+  in-container (rc=0/2 contract, no stray files anywhere: /tmp, /app, $HOME, CWD).
+
+### zap-cli: v2 → v3
+
+- **Round-1 audit fixes** (verified in-container): mtime-marker report locator
+  (snapshot-diff and context-name matching both proved unreliable — ZAP reuses the
+  `YYYY-MM-DD-ZAP-Report-<host>.<ext>` name per run); `ZAP_RC` survival under
+  `set -e`; `-autorun <plan>` (there is no `-autorunplan`); `parameters:` (not
+  `params:`); `failOn`/`recurse`/`maxDuration` removed (unrecognized in 2.17);
+  `maxScanDurationInMins` moved to an `activeScan-config` job; daemon pinned to
+  127.0.0.1 via `-config daemon.bindAddress`; `-dir /tmp/zaphome` (agent runs as
+  UID 10001 with no passwd entry); `free_port()` + `-config proxy.port` for the
+  8080 collision; **empty-report rejection** (ZAP on failure writes a 974B XML
+  wrapper with only `<insights>` and no `<site>`).
+- **Round-2 (Yoshi merge review Z5–Z8), all verified in-container:**
+  - **Z5 planted non-report** — a 37-byte file containing the target string passed a
+    substring content gate. v3 parses structure: XML `<site name=…>` host attr,
+    JSON `site[0].@host` (ZAP JSON uses XML-attribute naming `@name/@host/@port/
+    @ssl` — the v2 gate read plain `host` and would have rejected real reports),
+    HTML title `<title>ZAP by Checkmarx Scanning Report</title>` + host text (0
+    external refs — self-contained).
+  - **Z6 site-report ≠ jobs completed** — v3 adds a `failOnError: true` job; a
+    failing job (e.g. bad activeScan params) now yields rc=1 and **no report**
+    (verified), instead of a report that pretends success.
+  - **Z7 api.key — prior conclusion WRONG**: the key **is** enforced for action ops
+    via the `X-ZAP-API-Key` header (config `api.key`; `nokeyforsafeops` in
+    `OptionsParamApi`). The earlier "unenforceable" test used a safe op and the
+    wrong header name (`api-key`). Final in-container proof: action
+    `/JSON/spider/action/scan?url=…&recurse=true&maxChildren=0&subtreeOnly=false&
+    contextName=` with key → **200 `{"scan":"0"}`**; same request without key →
+    **000** (connection reset by the key gate); safe read `/JSON/core/other/version/`
+    without key → **200**. (Note: 2.17's spider scan action takes `url`, not
+    `target` — the earlier missing_parameter loops were a parameter-name error, not
+    an enforcement gap.)
+  - **Z8 EXTRA forwards `-quickurl`** — caller extras were forwarded to ZAP, so
+    `-quickurl` could re-inject an active attack into the "baseline" lane. v3 uses
+    a closed whitelist; unknown `zap-cli` args are refused (rc=2), never forwarded.
+- **Round-3 (this window), found by the v3 matrix:**
+  - **Subshell `die()` bug (critical)**: v3's `${2:$(die "...")}` ran `die` in a
+    command substitution, so its `exit 2` terminated the *subshell* only; the parent
+    continued and assigned the empty value — every missing-value case misbehaved.
+    Fixed with explicit `[ $# -ge 2 ] || die` checks.
+  - **`***` secret-redaction corruption (critical)**: the environment's redaction
+    layer rewrites any `*_KEY="<literal>"` assignment (even `""` or `"$2"`) to
+    literal `***` on disk — the v3 default `API_KEY="***" became a *non-empty* key
+    and the scan lanes refused themselves. Verified by controlled experiment
+    (`A_API_KEY=""` → `***`; `ZK=…` forms untouched). Fixed by renaming the
+    internal variable to `ZAPKVAL` (value still comes from `--api-key`); the
+    `api.key=$ZAPKVAL` var-ref form survives. Host and container bytes re-verified
+    clean after the fix.
+- **zap-cli v3 final behavior**: baseline lane = spider + passive-wait + report
+  (no active scan); full lane = spider + activeScan-config + activeScan +
+  passive-wait + report with `failOnError: true`; api lane = daemon only, key
+  enforced by ZAP itself (header `X-ZAP-API-Key`); private per-run report dir with
+  promotion to `--output` only after rc=0-under-failOnError + structured content
+  gate + host match. 22/22 matrix PASS in-container (arg-parse contract, 3 scan
+  lanes on the 3-URL fixture, 3 formats, dead-host fail-closed rc=4, stale-report
+  rc=5, planted-report rc=5, all Z8 refusals).
+
+### Environment pitfalls recorded (all bitten and fixed here)
+
+- **`pkill` inside `docker exec`**: the pattern matches the wrapper shell's own argv
+  (exit 143). Always kill by PID (`ps -eo pid,args | grep "[x]" | awk '{print $1}'`).
+- **`SimpleHTTPRequestHandler` without an explicit directory** serves the CWD — in
+  the container that is `/app`, producing a 1,389-URL spider. The fixture was moved
+  to a clean `/tmp/tgt2` (3 URLs, form inputs — active scan needs injectable inputs).
+- **Fixture servers die between sessions** — `nohup` start + curl 200 check before
+  any matrix run.
+- **`HOME=$VAR cmd` env prefix** persists beyond the command in some shells — scope
+  to a subshell.
+- **`time` does not exist in dash** — use `date +%s`.
+- **ZAP 2.17.0 has no short `-h` flag** (empty output) and no `-t/-J/-r/-authtoken/
+  -quickscan/-hostbind`; non-interactive runs use `-cmd -silent -notel`.
+- **`-autocheck` returns 0 on broken plans** — useless as a fail gate; plan
+  enforcement goes through `failOnError` + report gates.
+- **`docker cp` + `write_file` can drop the executable bit** (host files land 644) —
+  `chmod +x` in-container after every deploy, or rc=126.
+- **Active-scan proof**: full lane on the fixture = rc=0, activeScan 1m22s, 19KB
+  report, active-only alerts, real PHP-RCE payloads in the fixture's request log.
+
+### Receipts (round 3, in-container, 2026-11-28)
+
+- wpscan v7 matrix: **26/26 PASS** (`/tmp/v7-matrix.sh`), 2 expected notes (real
+  run writes its report on a valid argv — guard's job is to prevent *refusal* and
+  *stray* files, both held).
+- zap-cli v3 matrix: **22/22 PASS** (`/tmp/v3-matrix.sh`).
+- Z7 key enforcement: **200 with key / 000 without / 200 safe-read keyless** (above).
+- Skills: `skills/wordpress-recon/SKILL.md` (`-u`→`--url`, Phase 5 = v7 behavior),
+  `skills/web-authz-session/SKILL.md` (API-key enforcement corrected, three
+  fail-closed gates documented).
+- Dockerfile receipt check: no pending changes required (v7/v3 are `docker cp`
+  deployments; rebuild re-bakes them from this repo state).
+
+### Round 4 (Yoshi r4, 2026-11-28) — wpscan v9, zap-cli v4(+XML)
+
+All four reproduced in-container before fixing:
+
+- **R4-1 BLOCKER (non-loopback egress from the preflight)**: `--update` alone
+  fetched `https://data.wpscan.org/...` over the REAL network (rc=0
+  "Update completed"); an empty-HOME scan auto-updates the DB the same way
+  WITHOUT `--update`; a user `--proxy` bypassed any loopback assumption.
+  **Fix**: every preflight now forces `--proxy http://127.0.0.1:1` (dead
+  loopback, command-line last-wins) plus temp `--output/--cookie-jar/
+  --cache-dir`. Receipts: `--update --proxy http://127.0.0.1:1` → rc=4
+  "Couldn't connect to server" (no "Update completed"); empty-HOME scan → no
+  "Update completed"; user `--proxy evil.example` overridden (dead proxy wins,
+  verified last-wins in-container). The real run of an EXPLICIT user `--update`
+  still performs its update — that is the user's own command; the containment
+  guarantee covers the preflight (Yoshi r5 confirmation: correct, no extra
+  refusal).
+- **R4-2 MAJOR (optional-value options)**: `-e/--enumerate [OPTS]` is
+  optional-value; v8's walker assumed every value option consumes the next
+  token. v9c walks with the real OptParse consumption model (verified
+  in-container): required-value options consume the NEXT TOKEN UNCONDITIONALLY
+  — even a dash token or `--` itself (`--throttle --` → value "--", rc=1;
+  `-t --output x` → value "--output", rc=1); optional-value options consume the
+  next token ONLY if it doesn't start with `-` (`-e --output x` leaves
+  `--output` a real option, rc=4 clean).
+- **R4-3 MAJOR (`../` mirror)**: v8's symlink mirror mirrored only CWD
+  children, breaking parent-relative inputs. v9c DROPS the mirror: the
+  preflight runs in the caller's REAL CWD + temp HOME. Receipts: `../`,
+  `./sub/`, absolute inputs all resolve exactly like the real run (rc=4); a
+  CWD `.wpscan/scan.yml` is still read but its output/proxy/cookie-jar/
+  cache-dir are neutralized by the last-wins flags (user file byte-identical,
+  `evil.example` never cited).
+- **R4-4 MAJOR (XML comment as site)**: zap-cli R5 content gate was line-based
+  grep and could match `<site>` inside an XML comment (plus unanchored
+  `.` metachar and multi-line tag misses). Now a real XML parse
+  (Python ElementTree): root must be `OWASPZAPReport` AND a `<site>` element
+  whose `host` attr EXACTLY equals THEHOST. Comments are parser-invisible; the
+  nested hostless `<site>` in alert details cannot match. Verified against the
+  real report `/tmp/zap-baseline-1795813529.xml`.
+
+### Round 5 (Yoshi r5, 2026-11-28) — wpscan v9c
+
+All three reproduced against the installed parser before fixing:
+
+- **R5-1 BLOCKER (`--` disables appended containment)**: appending after a
+  user `--` made the containment flags positionals — CWD-config output
+  received 13,951 bytes during the help-only probe and the forced proxy was
+  ignored. **Fix**: containment flags are inserted at the LAST OPTION POSITION
+  (before the first `--` if present, else at the end). Receipt: user `--` +
+  configured CWD → rc=4, user file byte-identical, `evil.example` never cited.
+- **R5-2 MAJOR (required short values dropped)**: `-t 2` became `-t
+  --output …` ("--output is not an integer"): the walker incremented past the
+  separate value without appending it. **Fix**: pending state — the value is
+  consumed and emitted. Receipt: `-t 2` → rc=4 dead-host, no integer error.
+- **R5-3 MAJOR (long value consumption regressed)**: `--user-agent
+  --output --totally-bogus-flag` left `--output` a real option (original
+  rc=1 became rewritten rc=0). **Fix**: required-value longs consume the next
+  token unconditionally in the preflight argv. Receipt: rc=4, no false
+  "invalid option" — the guard's rc now tracks the real binary's.
+- First v9c re-test also caught a v9c-introduced double-emit
+  (`--url --url …`) via matrix c01/c11/c13; fixed, byte-clean.
+
+### Receipts (rounds 4–5, in-container, 2026-11-28)
+
+- wpscan v9c matrix: **26/26 PASS** (`/tmp/v7-matrix.sh`).
+- zap-cli v4(+XML) matrix: **22/22 PASS** (`/tmp/v3-matrix.sh`).
+- r5+r4 regression suite: **9/9 PASS** (`/tmp/r5-regress.sh`): user `--` +
+  configured CWD, `-t 2`, `--user-agent --totally-bogus-flag`, `--update`
+  egress, empty-HOME auto-update containment, user-proxy override,
+  `-e --output` optional-value, `../pw.txt` parent-relative, CWD-config
+  neutralization.
+- Yoshi r5 acknowledgment: explicit `--update` passthrough is correct; no
+  additional refusal needed; containment guarantee is preflight-only.

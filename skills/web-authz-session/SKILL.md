@@ -53,18 +53,31 @@ ZAP (OWASP ZAP, baked as `zap.sh`, standalone zip on the image's Java 17) is the
 automation layer for the checklist above, not a replacement for it: a ZAP finding is a
 lead until the two-account proof in this skill's evidence standard is produced.
 
-- Baseline pass (non-destructive, the intended first move): spider the in-scope app,
-  then a baseline active scan. Run headless with a bounded budget:
+- Baseline pass (NON-destructive, the intended first move) — use the baked `zap-cli`
+  shim, which builds a ZAP automation plan (spider + passiveScan-wait + report):
   ```
-  zap.sh -cmd -daemon -port 8090 -hostbind 127.0.0.1          # start the API
-  # then via the API or zap-cli equivalent:
-  #   spider -> baseline scan -> stop
+  timeout 1800 zap-cli -t <http://in-scope-target> --scan-type baseline --output /tmp/zap-baseline.xml
   ```
-  In practice prefer the built-in one-shot baseline against the scope:
-  ```
-  timeout 1800 zap.sh -cmd -quickscan <http://in-scope-target>
-  ```
-  `-quickscan` = passive scan + baseline active scan + context setup, one command.
+  That lane performs NO active scanning (verified against ZAP 2.17.0 bytecode,
+  2026-11-27: the plan path is passive-only).
+- ACTIVE scanning is a separate, operator-authorized decision:
+  `zap-cli -t <target> --scan-type full` adds an activeScan-config + activeScan job
+  (10-minute budget) and WILL attack the target. Never default to it.
+- WARNING — phantom flags from older ZAP docs do NOT exist in the baked 2.17.0
+  (verified against `zap.sh -h`, 2026-11-27): `-quickscan`, `-hostbind`, `-authtoken`,
+  `-t` (as a scan flag), `-J`, `-r`. And the real one-shot `-quickurl` is the
+  QuickAttacker ACTIVE-attack path ("The URL to attack.") — it is NOT a baseline
+  recon. If you hand-write ZAP, use `zap-cli`'s mechanism instead:
+  `zap.sh -cmd -silent -notel -dir <writable-home> -config proxy.port=<free> -autorun <plan.yaml>`
+  (plan format: `env.contexts[].urls` + `jobs:` spider/passiveScan-wait/report; the
+  report job takes `reportDir` + `template`, e.g. `traditional-json`).
+- The report lands in the per-run private report dir and is only promoted to
+  `--output` after three fail-closed gates (Yoshi review round 2, 2026-11-28):
+  ZAP rc=0 under `failOnError: true` (every job completed — a failed activeScan
+  can no longer publish passive-only results), the report file present in the
+  private dir, and structured content carrying the target host
+  (`<site ... host="...">` / JSON `site[0].@host` / HTML title+host). Unknown
+  `zap-cli` args are refused (never forwarded to ZAP).
 - Keep the scope tight: only in-scope hosts, only in-scope paths. ZAP does not
   enforce scope by itself — out-of-scope hosts it reaches become your scope problem.
 - Authenticated testing with ZAP needs a logged-in context (a session cookie for
@@ -73,11 +86,19 @@ lead until the two-account proof in this skill's evidence standard is produced.
   that is enough to write the finding; the authenticated pass is for confirming
   function-level authorization, done per the IDOR/BOLA checklist by hand.
 - Rate: ZAP's default active-scan rate is aggressive for production; on a live
-  client app, cap it (`-conf api.key` is unrelated — use the scanner timing config or
-  just `-quickscan` for the baseline and reserve full active scans for the agreed
-  window). Quote the ZAP version and the report path in the evidence.
-- `zap.sh -h` prints the full option set; the daemon mode `-daemon -port 8090`
-  exposes the JSON API at `http://127.0.0.1:8090` for scripted baseline runs.
+  client app, cap it with the `activeScan-config` job's `maxScanDurationInMins`
+  (the activeScan job itself takes NO duration parameter in 2.17 — `maxDuration`
+  and `recurse` are both unrecognized and turn the plan into a warning/failure).
+  The baked `zap-cli` already caps active scans at 10 minutes. Quote the ZAP
+  version and the report path in the evidence.
+- The daemon mode (`zap-cli --daemon true --port 8090`) exposes the JSON API at
+  `http://127.0.0.1:8090` for scripted runs; it is loopback-pinned
+  (`-config daemon.bindAddress=127.0.0.1`). API key (verified 2026-11-28 on a
+  live daemon): pass `--api-key KEY` and the daemon enforces it — action ops
+  (spider/scan) answer only to requests carrying the matching
+  `X-ZAP-API-Key` header; no key or wrong key gets the connection dropped.
+  Safe read ops (`/json/core/other/version/` etc.) work keyless by default
+  (`api.nokeyforsafeops`). Never expose it beyond loopback regardless.
 
 ## Evidence standard
 

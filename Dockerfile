@@ -568,17 +568,20 @@ RUN set -eux; \
     wpscan --version 2>&1 | grep -qiE "Version ${WPSCAN_GEM_VERSION}"; \
     # wpscan guard is live and fail-closed. Two receipts, each asserts what the
     # guard actually guarantees — not a substring a broken state could also emit.
+    # `grc=0; … || grc=$?` is mandatory under set -e: a bare command-substitution
+    # assignment with a non-zero exit aborts the RUN before the check (the first
+    # draft died exactly this way on the EXPECTED rc=2, caught in peer review).
     # (1) Bogus flag: must be rejected rc=2 with the EXACT invalid-option line. A
     #     missing binstub also exits 2 but emits no such line, so it fails here.
     # (2) Valid args: first arg is --url (NOT --hh) so this exercises the wrapper's
     #     dry-parse branch, not the pass-through; it must NOT be rejected (no rc=2,
     #     no guard line). The real run then fails to reach 127.0.0.1:1 — that is
     #     expected and proves the guard let a valid invocation through to wpscan.
-    gout=$(wpscan --url http://127.0.0.1:1 --totally-bogus-flag 2>&1); grc=$?; \
+    grc=0; gout=$(wpscan --url http://127.0.0.1:1 --totally-bogus-flag 2>&1) || grc=$?; \
     if [ "$grc" != "2" ] || ! printf '%s\n' "$gout" | grep -q "invalid option: --totally-bogus-flag"; then \
       echo "wpscan guard: FAIL - bogus flag not rejected rc=2 with exact diagnostic (got rc=$grc)"; exit 1; fi; \
     echo "wpscan guard: rejects a bogus flag (rc=2, exact diagnostic)"; \
-    gout=$(wpscan --url http://127.0.0.1:1 -e u1-10,ap --request-timeout 2 2>&1); grc=$?; \
+    grc=0; gout=$(wpscan --url http://127.0.0.1:1 -e u1-10,ap --request-timeout 2 2>&1) || grc=$?; \
     if [ "$grc" = "2" ] || printf '%s\n' "$gout" | grep -q "wpscan-guard"; then \
       echo "wpscan guard: FAIL - valid args rejected (rc=$grc)"; exit 1; fi; \
     echo "wpscan guard: valid args pass the dry parse (real run rc=$grc)"; \
