@@ -589,6 +589,24 @@ RUN set -eux; \
     zap-cli 2>&1 | grep -qE "target.*required"; \
     echo "CSA bake: prowler smbmap bloodhound-python checkov scout pacu wpscan zap.sh zap-cli all answer"
 
+# Azure CLI 2.93.0-1~bookworm (amd64). Self-contained .deb: bundles its own
+# Python 3.14 + OpenSSL under /opt/az, so it needs no apt deps and cannot fight
+# the image's python3.12 stacks. Pinned by SHA256 (Microsoft official apt feed);
+# the arm64 pin is documented in THIRD_PARTY_NOTES.md for the multi-arch build.
+# Coverage receipt: `az version` answers. No live-tenant receipt claimed (no
+# subscription owned) — the brief's receipt-based-claims rule stays intact.
+ARG AZURE_CLI_VERSION=2.93.0-1~bookworm
+ARG AZURE_CLI_SHA256=2ec5ed9e36f998752ea02c9a85a0e0c1cb215a8effb8c5da75d4d8dd00b7c57b
+RUN set -eux; \
+    curl -fsSL --retry 3 -o /tmp/azure-cli.deb \
+      "https://packages.microsoft.com/repos/azure-cli/pool/main/a/azure-cli/azure-cli_${AZURE_CLI_VERSION}_amd64.deb"; \
+    echo "${AZURE_CLI_SHA256}  /tmp/azure-cli.deb" | sha256sum -c -; \
+    dpkg -i /tmp/azure-cli.deb; \
+    rm -f /tmp/azure-cli.deb; \
+    az version --output json > /tmp/az-version.json && cat /tmp/az-version.json; \
+    rm -f /tmp/az-version.json; \
+    echo "azure-cli bake: az ${AZURE_CLI_VERSION} (amd64) answers"
+
 # Preinstall Playwright MCP and CLI (globally) so no network download is needed at runtime.
 # @playwright/mcp: the seeded browser MCP runs the playwright-mcp binary directly.
 # `npx @playwright/mcp` is not used: it queries the npm registry on every start even

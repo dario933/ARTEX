@@ -36,8 +36,27 @@ tools as ARTEX's own.
   network **listener** (LLMNR/NBT-NS/MDNS), and where it is used it is used
   non-destructive, listen-only. Install per-engagement if a scope needs it; the
   `skills/ad-surface` playbook records it as a documented gap, not a capability.
-- **az** (Azure CLI) — not in the CyberStrikeAI fork; remains a gap (Azure's official
-  install if/when Dario wants it).
+- **az (Azure CLI) — baked 2026-11-28 (was a gap).** `az 2.93.0-1~bookworm`
+  (amd64), self-contained .deb (bundles Python 3.14 under /opt/az, no apt deps,
+  no conflict with image python3.12). Pin: SHA256
+  `2ec5ed9e36f998752ea02c9a85a0e0c1cb215a8effb8c5da75d4d8dd00b7c57b` (amd64),
+  `22dbcbb2e093673384a74b2b70e08a80d075742147036b35a4a79c65532a3e7fa` (arm64),
+  both `azure-cli_2.93.0-1~bookworm`. Chain of trust verified 2026-11-28:
+  Microsoft release key (primary fpr `BC52 8686 B50D 79E3 39D3 721C EB3E 94AD
+  BE12 29CF`) Good signature on InRelease; Packages.gz hash matched the
+  declared value before the .deb hash was taken from it. Build gate:
+  `az version` must answer or the build fails. Coverage: installed + version
+  receipt only — NO live-tenant receipt (no subscription owned); the brief's
+  receipt-based-claims rule is not stretched.
+- **garak NOT baked in the image (2026-11-28, design accepted by Yoshi).**
+  The AI-systems lane runs from a dedicated host venv
+  `~/tools/agentsec-vendors/garak-env` (editable install from the vendored
+  checkout, pinned commit `a60b333a334702a391f26d8a17b1c85b44155d46`,
+  banner `garak LLM vulnerability scanner v0.17.2.pre1`). Rationale: garak pulls torch (~2 GB) + transformers — wrong
+  weight class for an 18.8 GB engagement image; the lane is agent-side by
+  nature (it probes live LLM endpoints; target scope is enforced per
+  engagement, and host egress is the normal path). Receipt: `garak --version`
+  in the venv; no live-target receipt yet (needs Dario-named targets/keys).
 - **kubectl** — still not baked (see `TARGET_CLASSES.md` notes; `dl.k8s.io` 404s).
 - **BloodHound CE collector jar** — does not exist as a published artifact; the
   `bloodhound` pip package (ingestor) is what is baked. A CE graph build would need
