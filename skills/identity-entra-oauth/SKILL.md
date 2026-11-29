@@ -1,6 +1,6 @@
 ---
 name: identity-entra-oauth
-description: "Invoke this skill for Microsoft identity reconnaissance from Linux: Entra ID (Azure AD) tenant/identity-governance/PIM enumeration with roadrecon (azgather, iggather, pimgather) and read-only Active Directory Certificate Services discovery with certipy find. Recon/assessment only — the lane holds no token-attack tooling (roadtx cut on purpose) and the abuse subcommands (roadrecon auth/gather/dump, certipy forge/relay/req) are forbidden by this skill. Built 2026-11-28; design ACCEPTED by Yoshi."
+description: "Invoke this skill for Microsoft identity reconnaissance from Linux: Entra ID (Azure AD) tenant/identity-governance/PIM enumeration with roadrecon (azgather, iggather, pimgather) and network-active read-only Active Directory Certificate Services discovery with certipy find (live LDAP/RPC/HTTP enrollment requests; observable to the DC/CA). Recon/assessment only — the lane holds no token-attack tooling (roadtx cut on purpose) and the abuse subcommands (roadrecon gather/dump, certipy forge/relay/req) are forbidden by this skill. Built 2026-11-28; design ACCEPTED by Yoshi."
 ---
 
 # Identity — Entra ID / OAuth / ADCS Recon
@@ -18,11 +18,14 @@ certificates.
   Entra credential or application registration. The gathered JSON is the evidence
   artifact.
 - **Forbidden subcommands** (the skill refuses them, the report states why):
-  `roadrecon auth` (token acquisition beyond the scoped credential's own token),
   `roadrecon gather`/`gatherall`/`dump*` (bulk export beyond the three recon
-  modules), and `certipy forge`/`relay`/`req`/`auth` (certificate abuse, NTLM
-  relay, authentication — all attack, not recon). `certipy find` is the only
-  certipy subcommand this lane runs, and it is read-only AD CS discovery.
+  modules), `roadrecon auth` **used for token acquisition/attack** — it is
+  allowed *only* as the one-time bootstrap that turns the owner-provided scoped
+  Entra credential into the token file `azgather`/`iggather`/`pimgather` consume
+  (`-f` / `--tokens-stdin`); nothing beyond that scope credential, ever. And
+  `certipy forge`/`relay`/`req`/`auth` (certificate abuse, NTLM relay,
+  authentication — all attack, not recon). `certipy find` is the only certipy
+  subcommand this lane runs.
 - **No Windows tooling in the default lane.** No wine, no Rubeus, no ADConnectDump
   (that is extraction, not enumeration). If an engagement genuinely needs a
   Windows-vantage identity check, it is a per-task owner decision, documented in
@@ -30,16 +33,19 @@ certificates.
 - **Credentials are the finding.** A scoped credential that can read PIM
   assignments it should not see, or enumerate a tenant's application secrets, is
   itself the report — stop there. Do not chain toward a higher-privileged token.
-- **Read-only ADCS.** `certipy find` contacts the CA's HTTP endpoints to enumerate
-  configuration (templates, certificate permissions, CA capabilities). It requests
-  no certificate and modifies nothing.
+- **Read-only, but network-active, ADCS.** `certipy find` is not a passive
+  scan: it performs **live LDAP, MS-DRSR/RPC, and HTTP enrollment
+  requests** against the domain controller and CA to enumerate templates and
+  CA capabilities. It sends no certificate request and modifies nothing, but it
+  *is* active network traffic to the DC/CA — treat a `certipy find` run as an
+  observable, logged engagement, not a silent enumeration.
 
 ## Tools (baked)
 
 | Tool | What it does here | Command |
 |---|---|---|
-| **roadrecon** (in `/opt/p1venv`, on PATH) | Entra ID recon: application registrations, OAuth consent grants, service principals, groups, Identity Governance, PIM registrations — the exact recon CISA AA26-237A ran | `roadrecon azgather --username <u> --password <p> --domain <tenant.onmicrosoft.com>` / `roadrecon iggather …` / `roadrecon pimgather …` |
-| **certipy** (in `/opt/p1venv`, on PATH) | Read-only AD CS discovery: CA/AD configuration, vulnerable certificate templates (ESC1–ESC13), misconfigurations | `certipy find -u <user> -dc <dc> --bloodhound` (collect only) |
+| **roadrecon** (in `/opt/p1venv`, on PATH) | Entra ID recon: application registrations, OAuth consent grants, service principals, groups, Identity Governance, PIM registrations — the exact recon CISA AA26-237A ran | `roadrecon azgather -f <TOKENFILE>` (token file from a prior scoped `roadrecon auth`, or `--tokens-stdin`) / `roadrecon iggather …` / `roadrecon pimgather …` |
+| **certipy** (in `/opt/p1venv`, on PATH) | **Network-active** AD CS discovery (LDAP/RPC/HTTP enrollment; read-only — requests no certificate, modifies nothing): CA/AD configuration, vulnerable certificate templates (ESC1–ESC13), misconfigurations | `certipy find -u <user> -p <pw> -dc-ip <ca-ip> -dc-only` (`-dc-host` for a hostname; `-dc-only` is the default scope) |
 
 Both are pinned in the Dockerfile (`roadrecon==2.0.0`, `certipy-ad==5.1.0`,
 `roadlib==1.7.0`) in their own venv `/opt/p1venv` on the image's Python 3.12.

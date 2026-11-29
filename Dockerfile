@@ -629,14 +629,18 @@ RUN set -eux; \
 #   NO data: gophish only runs when the phishctl wrapper starts it, and phishctl
 #   writes a per-engagement config binding admin+phish servers to 127.0.0.1 with
 #   a fresh SQLite DB. The wrapper is the only path to gophish (raw binary is not
-#   on PATH) and is mechanically fail-closed: a non-loopback SMTP profile is
-#   refused without an owner approval file naming the exact host, and campaign
-#   creation is refused unless the referenced profile is loopback (drill mode) or
-#   an approval file matches the EXACT recipients+sender+content hashes recomputed
-#   from live server state. The local drill (loopback sink) is incapable of
-#   external delivery by construction. The build below asserts the gate is live:
-#   it starts a throwaway gophish on 127.0.0.1, proves a non-loopback smtp profile
-#   is REFUSED rc=2 and a loopback one is allowed rc=0, then stops it.
+#   on PATH) and is a **send gate, not an access boundary**: on the normal
+#   phishctl path a non-loopback SMTP profile is refused without an owner
+#   approval file naming the exact host, and campaign creation is refused
+#   unless the referenced profile is loopback (drill mode) or an approval file
+#   matches the EXACT all-groups recipients + sender + content hashes recomputed
+#   from live server state. It is a *gate*, not an access boundary: the agent
+#   runs as the container's single root uid=0 and shares the filesystem + ARTEX
+#   admin token, so nothing here removes the ability to act outside phishctl —
+#   the loopback config is the normal drill path, not a hard egress wall. The
+#   build below asserts the gate is live: it starts a throwaway gophish on
+#   127.0.0.1, proves a non-loopback smtp profile is REFUSED rc=2 and a
+#   loopback one is allowed rc=0, then stops it.
 ARG ROADLIB_VERSION=1.7.0
 ARG ROADRECON_VERSION=2.0.0
 ARG CERTIPY_AD_VERSION=5.1.0
@@ -704,7 +708,7 @@ RUN set -eux; \
     rm -rf /tmp/build-gp; \
     unset PHISHCTL_DATA; \
     pkill -x gophish 2>/dev/null || true; \
-    echo "P2 bake: gophish ${GOPHISH_VERSION} + phishctl fail-closed send boundary"
+    echo "P2 bake: gophish ${GOPHISH_VERSION} + phishctl send gate live (refusals proven)"
 
 # Preinstall Playwright MCP and CLI (globally) so no network download is needed at runtime.
 # @playwright/mcp: the seeded browser MCP runs the playwright-mcp binary directly.

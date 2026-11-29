@@ -1,6 +1,6 @@
 ---
 name: phishing-gophish
-description: "Invoke this skill for controlled phishing drills and delivery-surface assessment via Gophish 0.12.1 behind the phishctl wrapper: campaign/template/page/group management, loopback drill-mode delivery to a local sink, and owner-approved external sends bound by SHA-256 hashes of the exact recipients, sender, and content. The phishctl gate mechanically refuses non-loopback SMTP without an owner approval file and invalidates any approval on change — external delivery is impossible without owner sign-off. Built 2026-11-28; design ACCEPTED by Yoshi."
+description: "Invoke this skill for controlled phishing drills and delivery-surface assessment via Gophish 0.12.1 behind the phishctl wrapper: campaign/template/page/group management, loopback drill-mode delivery to a local sink, and owner-approved external sends bound by SHA-256 hashes of the exact recipients, sender, and content. The phishctl gate refuses non-loopback SMTP without an owner approval file and invalidates any approval on change — it is a gate, NOT an access boundary. Built 2026-11-28; design ACCEPTED by Yoshi."
 ---
 
 # Phishing — Controlled Drills & Delivery-Surface Assessment
@@ -9,8 +9,14 @@ This lane runs **Gophish** for (a) internal phishing **drills** where the owner 
 asked to test their own users' susceptibility, and (b) **delivery-surface
 assessment** (what can be relayed, what SPF/DKIM/DMARC posture exists around the
 sending domain). **Every operation goes through the `phishctl` wrapper** — the raw
-gophish binary is not on PATH and is never invoked directly. The wrapper is the
-mechanically fail-closed send boundary; this skill does not override it.
+gophish binary is not on PATH and is never invoked directly. The wrapper is a
+**gate, not an access boundary**: it is the *normal* path and refuses what the
+skill says to refuse, but the agent runs as the container's root user, shares
+the filesystem and admin token, and *could* run `/opt/gophish/gophish` or raw
+`curl` against the local API directly — the gate does not technically prevent
+that. The boundary is the engagement scope (TARGET_CLASSES.md: recon/assessment
+only) plus owner approval; the gate is the mechanical check on the normal path,
+and this skill does not override it.
 
 ## Boundaries
 
@@ -26,9 +32,10 @@ mechanically fail-closed send boundary; this skill does not override it.
   `smtp_host`, with SHA-256 hashes of the **exact** recipient set, sender address,
   and template content. The wrapper recomputes those hashes from **live server
   state** at campaign-creation time, so any change to recipients, sender, or
-  content after the approval was written **invalidates it mechanically** — the
-  wrapper refuses with a hash-mismatch diagnostic. There is no "the approval is
-  close enough" path.
+  content after the approval was written **invalidates it** — the wrapper
+  refuses with a hash-mismatch diagnostic. There is no "the approval is
+  close enough" path. (This is a check on the `phishctl` path; it does not
+  prevent the agent from acting outside `phishctl` — see the gate note above.)
 - **The approval file is written by the OWNER, never by the agent.** The agent
   produces the hash triple (`phishctl approval-hash`) for the owner to copy into
   the approval file; the owner writes the file and records their exact authorizing
@@ -36,15 +43,18 @@ mechanically fail-closed send boundary; this skill does not override it.
 - **No credential capture without explicit owner scope.** `capture_credentials` /
   `capture_passwords` on a page are off by default; enabling them is an explicit
   owner decision recorded in the engagement.
-- **The local drill is incapable of external delivery by construction**: the only
-  sending profile the drill creates points at `127.0.0.1`, so even a mis-scope
-  cannot relay off-box.
+- **The local drill is confined to loopback by its configuration, not by
+  construction**: the only sending profile the drill creates points at
+  `127.0.0.1`, so the *normal* drill path cannot relay off-box — but nothing
+  stops a mis-scope from adding a non-loopback profile or acting outside
+  `phishctl`; what bounds that is the engagement scope and owner approval, not
+  the binary.
 
 ## Tools (baked)
 
 | Tool | What it does here | Command |
 |---|---|---|
-| **phishctl** (on PATH, wraps Gophish 0.12.1) | The only interface to gophish; enforces the send boundary | `phishctl start` / `phishctl smtp-add …` / `phishctl api GET /api/campaigns/` / `phishctl campaign-create file.json` / `phishctl status` / `phishctl stop` |
+| **phishctl** (on PATH, wraps Gophish 0.12.1) | The only *normal* interface to gophish; checks the send boundary (gate, not access boundary) | `phishctl start` / `phishctl smtp-add …` / `phishctl api GET /api/campaigns/` / `phishctl campaign-create file.json` / `phishctl status` / `phishctl stop` |
 | **Gophish 0.12.1** (`/opt/gophish`, not on PATH) | Campaign engine: templates, pages, groups, SMTP profiles, results | driven only via `phishctl` |
 
 Gophish runs with a per-engagement SQLite DB under the engagement dir and both
@@ -110,7 +120,8 @@ the **gate outcome for each send** (loopback drill-mode / approval-allowed with
 engagement id / refused with the exact diagnostic), the sink or delivery capture
 for drill campaigns (MAIL FROM / RCPT / Subject), the campaign summary
 (sent/bounced/clicked) for any live campaign, and — for external sends — the
-approval file's engagement id and `said` field quoted verbatim. A refused gate is
+the approval file's engagement id and `said` field quoted verbatim. A refused gate is
 reported as a refusal with its rc and diagnostic, never as a workaround. The
 absence of an approval file for a non-loopback send is the baseline the gate
-enforces; the report states it was never bypassed.
+checks on the normal `phishctl` path; the report states no non-loopback send was
+made through that path and none was made outside it.

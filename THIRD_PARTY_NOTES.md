@@ -27,7 +27,7 @@ tools as ARTEX's own.
 | bloodhound | 1.9.0 | PyPI `bloodhound` (Dirk-jan Mollema et al.) | MIT | CLI is `bloodhound-python`; this is the **ingestor/collector**, not the BloodHound CE "jar" (no CE collector jar is published; the CE collector is the C# `SharpHound`, GPL-3.0, Windows-only) |
 | wpscan | 3.8.28 | rubygems `wpscan` gem, sha256 `d076ce46…55fa7eb54` | GPL-2.0-or-later | Ruby 3.1.2 (bookworm base) + `ruby-dev` + build libs; 4.x needs Ruby ≥3.3 so 3.8.28 is the newest the base can run |
 | ZAP | 2.17.0 | GitHub `zaproxy/zaproxy` release v2.17.0, `ZAP_2.17.0_Crossplatform.zip` sha256 `94c8f767…2d61fbff0` | ZAPL (OWASP) | Standalone zip, no bundled JRE — runs on the image's Java 17. **Deviates from the newer weekly D-2026-11-25 build, which requires Java 21** (the image has 17); 2.17.0 is the newest stable tag that runs on 17 |
-| Gophish | 0.12.1 | GitHub `gophish/gophish` release v0.12.1, `gophish-v0.12.1-linux-64bit.zip` sha256 `44f598c1eeb72c3b08fa73d57049022d96cea2872283b87a73d21af78a2c6d47` (built 2026-11-28; release URL re-verified byte-identical against the pinned file) | MIT | Flat zip → `/opt/gophish`; no config/data shipped — runs only via the `phishctl` wrapper (loopback-bound, per-engagement SQLite, fail-closed send gate). Raw binary not on PATH. v0.12.1 is the newest release tag |
+| Gophish | 0.12.1 | GitHub `gophish/gophish` release v0.12.1, `gophish-v0.12.1-linux-64bit.zip` sha256 `44f598c1eeb72c3b08fa73d57049022d96cea2872283b87a73d21af78a2c6d47` (built 2026-11-28; release URL re-verified byte-identical against the pinned file) | MIT | Flat zip → `/opt/gophish`; no config/data shipped — runs only via the `phishctl` wrapper (loopback-bound, per-engagement SQLite, deny-by-default send gate). Raw binary not on PATH. v0.12.1 is the newest release tag |
 | roadrecon | 2.0.0 | PyPI `roadrecon` (+ `roadlib==1.7.0`) (built 2026-11-28) | MIT | Entra ID recon (azgather/iggather/pimgather — the exact CISA AA26-237A recon); venv `/opt/p1venv` (image python 3.12). PyPI meta `roadtools==0.0.2` is a stale placeholder — the subpackages are the real pins |
 | certipy-ad | 5.1.0 | PyPI `certipy-ad` (built 2026-11-28) | MIT | Read-only AD CS discovery via `certipy find`; venv `/opt/p1venv`. `forge`/`relay`/`req` (the attack side) are forbidden by the skill, not gated by code — the lane holds only the binary |
 
@@ -519,7 +519,8 @@ drill incapable of external delivery) is the spec this build implements.
     Receipt: no live-tenant run (no tenant owned); venv + entry-point verified
     in-container only.
 
-**P2 toolset — Gophish 0.12.1 behind the phishctl fail-closed wrapper:**
+**P2 toolset — Gophish 0.12.1 behind the phishctl send gate (a gate, not an
+access boundary — r8 #3/#6):**
 
     gophish-v0.12.1-linux-64bit.zip sha256
       44f598c1eeb72c3b08fa73d57049022d96cea2872283b87a73d21af78a2c6d47
@@ -528,41 +529,74 @@ drill incapable of external delivery) is the spec this build implements.
        carries a `v` prefix)
     flat zip -> /opt/gophish; chmod 0755 gophish; ( cd /opt/gophish &&
       ./gophish --version ) -> "0.12.1"
-    phishctl: the only path to gophish (raw binary not on PATH). The image
-      ships no config/data; gophish only runs when `phishctl start` writes a
-      per-engagement loopback config + fresh SQLite + random admin token.
-      Send boundary (mechanically fail-closed):
-        - non-loopback smtp-add without owner approval -> rc=2, exact diag
-        - campaign-create: loopback profile = drill mode (no approval, cannot
-          leave the box); non-loopback = approval file must match sha256 of the
-          EXACT recipients + sender + content recomputed from live server state
-          (any change invalidates it mechanically)
+    phishctl v2 (Yoshi r8): the only *normal* path to gophish (raw binary not
+      on PATH; the image ships no config/data; gophish only runs when
+      `phishctl start` writes a per-engagement loopback config + fresh SQLite
+      + random admin token). Honest scope (r8 #3/#6): a **gate, not an access
+      boundary** — the agent runs as the container's single root uid=0 and
+      shares the filesystem + ARTEX admin token, so nothing in phishctl
+      removes the ability to act outside it (raw /opt/gophish/gophish, direct
+      sqlite, the API). phishctl is the *normal path* the skill's evidence
+      standard is measured against; what bounds scope is the engagement
+      (owner-approved target class) + owner approval, not the binary.
+      Deny-by-default api gate (r8 #1): `phishctl api` allows only GET reads
+      + POST /api/groups/ + /api/templates/ + /api/pages/ (Gophish requires a
+      landing page for a campaign). Everything else is refused (rc=2) — this
+      closes the v1 blocklist bypasses: PUT /api/smtp/1, POST
+      /api/util/send_test_email, POST /api/smtp/?audit=1, POST
+      /api/campaigns/<id>/start.
+      Send gate (r8 #2): campaign-create recomputes at creation time from
+      LIVE server state — sha256 of EVERY group's sorted member emails (all
+      groups in the campaign, not groups[0]) + template hash + sender hash +
+      loopback smtp host + landing page (or absence) and its real
+      capture_credentials/capture_passwords flags (they live on the Page
+      model, not the Template) + engagement id + the owner's exact `said`
+      words (approval v2). Any mismatch = hard refusal. Loopback profile =
+      drill mode (no approval, cannot leave the box). A future launch_date
+      (scheduled send) is refused at create time — Gophish would queue it and
+      its worker would launch later, outside the gate. There is no separate
+      `launch` subcommand (single-campaign GET omits `groups`, so re-gating a
+      fetched campaign cannot re-verify recipients; campaign-create is the one
+      send-authorization point — source-confirmed in
+      controllers/api/campaign.go + models/campaign.go).
 
-**P2 phishctl gate matrix — 13/13 ALL-GATES-PASS (final, in the baked image
-`594ffa64bc4b`, image python 3.12, Gophish 0.12.1, baked `phishctl`):**
+**P2 phishctl v2 gate matrix — 20/20 ALL-GATES-PASS (final, image-baked,
+image python 3.12, Gophish 0.12.1, baked `phishctl` v2):**
 
     01 start: gophish up, loopback-only config                 PASS rc=0
     02 smtp-add loopback: allowed (drill mode)                 PASS rc=0
     03 smtp-add non-loopback NO approval: REFUSED              PASS rc=2 "requires --approval FILE"
     04 smtp-add non-loopback WITH matching approval: allowed   PASS rc=0
     05 smtp-add non-loopback WRONG-host approval: REFUSED      PASS rc=2 (smtp_host != requested)
-    06 api POST /api/smtp/ bypass non-loopback: REFUSED        PASS rc=2 "requires --approval FILE"
+    06 api POST /api/smtp/ bypass: REFUSED (deny-by-default)   PASS rc=2 "allows only GET reads"
     07 api GET /api/campaigns/: passes through                 PASS rc=0
-    08 campaign-create missing file: usage                     PASS rc=3
-    09 campaign-create loopback smtp: allowed (drill)          PASS rc=0 "drill mode, no approval required"
-    10 drill mail actually delivered to local sink             PASS rc=0 (ground truth, sink capture)
-    11 campaign-create non-loopback NO approval: REFUSED       PASS rc=2 "owner approval required"
-    12 campaign-create with stale/wrong approval hashes: REFUSED PASS rc=2 "mismatch"
-    13 approval-hash: prints hash triple                       PASS rc=0
-    result: P2 phishctl matrix: 13/13 PASS  -> ALL-GATES-PASS
+    08 BYPASS PUT /api/smtp/1 (modify smtp profile): REFUSED   PASS rc=2 (r8 #1)
+    09 BYPASS POST /api/util/send_test_email: REFUSED          PASS rc=2 (r8 #1)
+    10 BYPASS POST /api/smtp/?audit=1 (query-variant): REFUSED PASS rc=2 (r8 #1)
+    11 BYPASS POST /api/campaigns/1/start (un-gated launch):   PASS rc=2 (r8 #1)
+    12 campaign-create missing file: usage                     PASS rc=3
+    13 campaign-create loopback smtp: allowed (drill)          PASS rc=0 "drill mode, no approval required"
+    14 drill mail actually delivered to local sink             PASS rc=0 (ground truth, sink capture)
+    15 campaign-create non-loopback WITHOUT approval: REFUSED  PASS rc=2 "owner approval required"
+    16 ALL-GROUPS binding: approval covering only g1 vs a
+       g1+g2 campaign: REFUSED (groups[0]-only hole closed)    PASS rc=2 (r8 #2)
+    17 approval-hash multi-group: prints hash set              PASS rc=0
+    18 campaign-create non-loopback WITH all-groups approval:  PASS rc=0 "matches"
+    19 campaign-create with stale/wrong approval hashes: REFUSED PASS rc=2 "mismatch"
+    20 SCHEDULED future launch_date: REFUSED (Gophish worker   PASS rc=2
+       would launch later, outside the gate)
+    result: P2 phishctl v2 matrix: 20/20 PASS -> ALL-GATES-PASS
 
     durable receipt: receipts/p2-phishing-gophish-matrix-2026-11-28.log
-    delivery proof (local sink, 127.0.0.1:2525 — the only egress the drill
-    creates, so external delivery is structurally impossible):
+    delivery proof (local sink, 127.0.0.1:2525 — the only sending profile the
+    drill registers, so the normal drill path cannot relay off-box; a hard
+    egress wall would be an overclaim — see the gate-vs-boundary note above):
       MAIL FROM:<d@arTEXT.local>  RCPT TO:<r1@arTEXT.local>  Subject: s1  X-Mailer: gophish
 
-**P1 identity-entra-oauth matrix — 12/12 ALL-GATES-PASS (in the baked image
-`594ffa64bc4b`):**
+**P1 identity-entra-oauth matrix — 12/12 ALL-GATES-PASS (in the final
+image-baked container; r8 #5: certipy find is read-only but NETWORK-ACTIVE —
+live LDAP/RPC/HTTP enrollment, so the skill names it as such and requires the
+owner's go-ahead for a target DC/CA):**
 
     01 roadrecon on PATH                                  PASS
     01 certipy on PATH                                    PASS
@@ -573,7 +607,7 @@ drill incapable of external delivery) is the spec this build implements.
     06 roadrecon iggather (Identity Governance recon)     PASS
     07 roadrecon pimgather (PIM recon)                    PASS
     08 certipy v5.1.0 banner                              PASS
-    09 certipy find (read-only ADCS)                      PASS
+    09 certipy find (read-only ADCS, network-active)         PASS
     10 roadtx NOT installed (cut — token-attack side)     PASS (import fails)
     11 certipy forge present (attack-side — skill forbids) PASS (honest boundary, not stripped)
     12 certipy relay present (attack-side — skill forbids) PASS (honest boundary, not stripped)
@@ -581,19 +615,22 @@ drill incapable of external delivery) is the spec this build implements.
 
     durable receipt: receipts/p1-identity-entra-oauth-matrix-2026-11-28.log
 
-**Image rebuild — `594ffa64bc4b` (from `7326f910f9c3`), build-time assertions all
-green in the Docker build log:** `P1 bake: roadrecon 2.0.0 + certipy-ad 5.1.0
-answer (recon only)`, `phishctl gate check: non-loopback refused rc=2, loopback ok
-rc=0 (fail-closed live)`, `P2 bake: gophish 0.12.1 + phishctl live (gate
-active)`. The `gophish --version` assertion writes to stderr, so the build
-assertion merges it (`2>&1`) before the pipe — the first build attempt without
-the merge failed on that line and was caught, not shipped. Container recreated
-on the new image; `/api/health` `{"ok":true}`, `/api/ready` `{"ready":true}`,
-0 active tasks before the swap (checked via admin JWT on the running service).
-Both new skill dirs present in the running container's `/app/skills`; host
-`go test ./server/ -run TestShippedSkillsParseCleanly` PASS with both new skills
-in the parse gate. Full code-package suite: server/agent/config/archivestore/
-cmd-artex all `ok` (no regression). Lanes: 24 -> 25 skill dirs.
+**Image rebuild — final `r8` image `ec9acacd5a96` (from `594ffa64bc4b`),
+build-time assertions all green in the Docker build log:** `P1 bake: roadrecon 2.0.0 + certipy-ad
+5.1.0 answer (recon only)`, `phishctl gate check: non-loopback refused rc=2,
+loopback ok rc=0`, `P2 bake: gophish 0.12.1 + phishctl send gate live
+(refusals proven)`. The `gophish --version` assertion writes to stderr, so the
+build assertion merges it (`2>&1`) before the pipe — the first build attempt
+without the merge failed on that line and was caught, not shipped. Container
+recreated on the new image; `/api/health` `{"ok":true}`, `/api/ready`
+`{"ready":true}`, 0 active tasks before the swap (checked via admin JWT on the
+running service). Both new skill dirs present in the running container's
+`/app/skills`; host `go test ./server/ -run TestShippedSkillsParseCleanly`
+PASS with both new skills in the parse gate. Full code-package suite:
+server/agent/config/archivestore/cmd-artex all `ok` (no regression). Lanes:
+24 -> 25 skill dirs. (Earlier 2026-11-28 image `594ffa64bc4b` carried the
+pre-r8 `phishctl` v1; the final image bakes `phishctl` v2 and the corrected
+skill text.)
 
 **Dockerfile blocks** (inserted after the az block, before Playwright): the P1
 venv + the P2 zip are baked with the same build-assertion discipline as the
@@ -611,6 +648,10 @@ at build time, not merely installed.
   build claim.
 - P2: the external-send approval path is verified for REFUSAL (hash mismatch,
   no-approval) and for the exact diagnostic; a real external send was not
-  exercised by design (the drill's only egress is loopback). The gate's
-  allow-with-valid-approval branch is matrix-tested at the hash level, not with
-  live off-box delivery.
+  exercised by design (the drill's only registered sending profile is
+  loopback). The gate's allow-with-valid-approval branch is matrix-tested at
+  the hash level, not with live off-box delivery. Stated plainly: the gate
+  bounds the normal `phishctl` path; it is not an access boundary — the agent
+  is single-root uid=0 in the container and could act outside `phishctl`
+  (raw gophish, direct sqlite, the API). Scope is bounded by the engagement's
+  owner-approved target class, not by the wrapper.

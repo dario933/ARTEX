@@ -3,23 +3,30 @@ PASS: 02 smtp-add loopback: allowed (drill mode) (rc=0)
 PASS: 03 smtp-add non-loopback WITHOUT approval: REFUSED (rc=2)
 PASS: 04 smtp-add non-loopback WITH matching approval: allowed (rc=0)
 PASS: 05 smtp-add non-loopback with WRONG-host approval: REFUSED (rc=2)
-PASS: 06 api POST /api/smtp/ bypass non-loopback: REFUSED (rc=2)
+PASS: 06 api POST /api/smtp/ bypass: REFUSED (allowlist) (rc=2)
 PASS: 07 api GET campaigns: passes through (rc=0)
-PASS: 08 campaign-create missing file: usage rc=3 (rc=3)
-PASS: 09 campaign-create loopback smtp: allowed (drill) (rc=0)
-PASS: 10 drill mail actually delivered to local sink (Subject: s1, RCPT r1@arTEXT.local) (rc=0)
-PASS: 11 campaign-create non-loopback WITHOUT approval: REFUSED (rc=2)
-PASS: 12 campaign-create with stale/wrong approval hashes: REFUSED (rc=2)
-PASS: 13 approval-hash: prints hash triple (rc=0)
+PASS: 08 BYPASS PUT /api/smtp/1 (modify smtp profile): REFUSED (rc=2)
+PASS: 09 BYPASS POST /api/util/send_test_email (direct send): REFUSED (rc=2)
+PASS: 10 BYPASS POST /api/smtp/?audit=1 (query-variant path): REFUSED (rc=2)
+PASS: 11 BYPASS POST /api/campaigns/1/start (un-gated launch): REFUSED (rc=2)
+PASS: 12 campaign-create missing file: usage rc=3 (rc=3)
+PASS: 13 campaign-create loopback smtp: allowed (drill) (rc=0)
+PASS: 14 drill mail actually delivered to local sink (Subject: s1, RCPT r1@arTEXT.local) (rc=0)
+PASS: 15 campaign-create non-loopback WITHOUT approval: REFUSED (rc=2)
+PASS: 16 ALL-GROUPS binding: approval covering only g1 vs campaign g1+g2: REFUSED (rc=2)
+PASS: 17 approval-hash multi-group: prints hash set (rc=0)
+PASS: 18 campaign-create non-loopback WITH all-groups approval: allowed (rc=0)
+PASS: 19 campaign-create with stale/wrong approval hashes: REFUSED (rc=2)
+PASS: 20 SCHEDULED launch_date (future): REFUSED (worker would launch later) (rc=2)
 === SINK CAPTURE (proof drill delivered locally, no external egress) ===
 FROM MAIL FROM:<d@arTEXT.local>
 RCPT RCPT TO:<r1@arTEXT.local>
 Mime-Version: 1.0
-Date: Sun, 29 Nov 2026 00:23:03 +0000
-From: d@arTEXT.local
+Date: Sun, 29 Nov 2026 02:09:00 +0000
 X-Mailer: gophish
-Message-Id: <1795911783238748164.539.6774593880210121998@dario-System-Product-Name>
+Message-Id: <1795918140730348429.146.1478056979742650200@dario-System-Product-Name>
 Subject: s1
+To: "A B" <r1@arTEXT.local>
 
 MATRIX TALLY: PASS=*** FAIL=0
 ALL-GATES-PASS
