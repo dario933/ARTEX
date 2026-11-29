@@ -34,8 +34,9 @@ NOTE: skill-audit — SkillSpector/semgrep; already used on ARTEX's own skills (
 NOTE: third-party-code-review / patch-diff — semgrep/trivy; offline-drillable like codeaudit but no fixture yet
 #
 # ===== Baked-tool gaps discovered this pass =====
-GAP: gh (GitHub CLI) NOT baked — referenced by cicd-git-secrets lane
 GAP: kubectl NOT baked — documented in TARGET_CLASSES.md notes (dl.k8s.io 404)
+RETRACTED: gh (GitHub CLI) — no lane invokes gh as a binary (command-form grep = 0 hits;
+  earlier "references" were github*/github-workflows substrings). No gap.
 #
 # ===== Summary =====
 # 6 lanes with offline drill evidence this pass (incl. cicd-git-secrets from earlier today):

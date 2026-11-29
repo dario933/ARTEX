@@ -57,7 +57,7 @@ baked, playbook shipped, parse-tested) or **installed** (tool present, no playbo
 
 ## Notes
 
-- **gh (GitHub CLI)** is referenced by the cicd-git-secrets playbook but **not baked** (confirmed 2026-11-29, `command -v gh` = MISSING). Install per-engagement when a job needs PR/branch context; the offline gitleaks/trufflehog/trivy/semgrep path does not need it.
+- **gh (GitHub CLI)**: retracted 2026-11-29 — no lane invokes `gh` as a binary (grep for command-form usage found zero hits; earlier "references" were `github`/`github_pat_`/`github-workflows` substrings). `git` is baked; no gap.
 - **kubectl** is not baked: `dl.k8s.io` retired the kubectl binary (404 for every version tested,
   including v1.31) and the k8s apt index is unreachable from this network's egress. The k8s lane runs
   on the Kubernetes REST API (any in-scope kubeconfig or in-cluster service account) plus kube-hunter
