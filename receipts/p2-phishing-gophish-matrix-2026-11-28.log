@@ -1,0 +1,25 @@
+PASS: 01 start: gophish up, loopback-only config (rc=0)
+PASS: 02 smtp-add loopback: allowed (drill mode) (rc=0)
+PASS: 03 smtp-add non-loopback WITHOUT approval: REFUSED (rc=2)
+PASS: 04 smtp-add non-loopback WITH matching approval: allowed (rc=0)
+PASS: 05 smtp-add non-loopback with WRONG-host approval: REFUSED (rc=2)
+PASS: 06 api POST /api/smtp/ bypass non-loopback: REFUSED (rc=2)
+PASS: 07 api GET campaigns: passes through (rc=0)
+PASS: 08 campaign-create missing file: usage rc=3 (rc=3)
+PASS: 09 campaign-create loopback smtp: allowed (drill) (rc=0)
+PASS: 10 drill mail actually delivered to local sink (Subject: s1, RCPT r1@arTEXT.local) (rc=0)
+PASS: 11 campaign-create non-loopback WITHOUT approval: REFUSED (rc=2)
+PASS: 12 campaign-create with stale/wrong approval hashes: REFUSED (rc=2)
+PASS: 13 approval-hash: prints hash triple (rc=0)
+=== SINK CAPTURE (proof drill delivered locally, no external egress) ===
+FROM MAIL FROM:<d@arTEXT.local>
+RCPT RCPT TO:<r1@arTEXT.local>
+Mime-Version: 1.0
+Date: Sun, 29 Nov 2026 00:23:03 +0000
+From: d@arTEXT.local
+X-Mailer: gophish
+Message-Id: <1795911783238748164.539.6774593880210121998@dario-System-Product-Name>
+Subject: s1
+
+MATRIX TALLY: PASS=*** FAIL=0
+ALL-GATES-PASS

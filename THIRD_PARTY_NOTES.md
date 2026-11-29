@@ -27,6 +27,9 @@ tools as ARTEX's own.
 | bloodhound | 1.9.0 | PyPI `bloodhound` (Dirk-jan Mollema et al.) | MIT | CLI is `bloodhound-python`; this is the **ingestor/collector**, not the BloodHound CE "jar" (no CE collector jar is published; the CE collector is the C# `SharpHound`, GPL-3.0, Windows-only) |
 | wpscan | 3.8.28 | rubygems `wpscan` gem, sha256 `d076ce46…55fa7eb54` | GPL-2.0-or-later | Ruby 3.1.2 (bookworm base) + `ruby-dev` + build libs; 4.x needs Ruby ≥3.3 so 3.8.28 is the newest the base can run |
 | ZAP | 2.17.0 | GitHub `zaproxy/zaproxy` release v2.17.0, `ZAP_2.17.0_Crossplatform.zip` sha256 `94c8f767…2d61fbff0` | ZAPL (OWASP) | Standalone zip, no bundled JRE — runs on the image's Java 17. **Deviates from the newer weekly D-2026-11-25 build, which requires Java 21** (the image has 17); 2.17.0 is the newest stable tag that runs on 17 |
+| Gophish | 0.12.1 | GitHub `gophish/gophish` release v0.12.1, `gophish-v0.12.1-linux-64bit.zip` sha256 `44f598c1eeb72c3b08fa73d57049022d96cea2872283b87a73d21af78a2c6d47` (built 2026-11-28; release URL re-verified byte-identical against the pinned file) | MIT | Flat zip → `/opt/gophish`; no config/data shipped — runs only via the `phishctl` wrapper (loopback-bound, per-engagement SQLite, fail-closed send gate). Raw binary not on PATH. v0.12.1 is the newest release tag |
+| roadrecon | 2.0.0 | PyPI `roadrecon` (+ `roadlib==1.7.0`) (built 2026-11-28) | MIT | Entra ID recon (azgather/iggather/pimgather — the exact CISA AA26-237A recon); venv `/opt/p1venv` (image python 3.12). PyPI meta `roadtools==0.0.2` is a stale placeholder — the subpackages are the real pins |
+| certipy-ad | 5.1.0 | PyPI `certipy-ad` (built 2026-11-28) | MIT | Read-only AD CS discovery via `certipy find`; venv `/opt/p1venv`. `forge`/`relay`/`req` (the attack side) are forbidden by the skill, not gated by code — the lane holds only the binary |
 
 ## Known gaps (not baked, and why)
 
@@ -475,3 +478,139 @@ JS, X-Content-Type-Options, Suspicious Comments, Cache-control). A COMPLETE
 run (spider finished within budget), not PARTIAL. The aggregate --timeout
 bound + conservative per-node defaults are verified live on the production
 target.
+
+### P1 identity-entra-oauth + P2 phishing-gophish lanes (2026-11-28, built; Yoshi ACCEPT with 6 conditions — lane-work-artex-wpscan-guard)
+
+Both lanes added per Dario "Build P2 and P1, include Yoshi too". Design sent to
+Yoshi before any install; his **ACCEPT with 6 conditions** (no wine /
+Linux-native recon; certipy-find for ADCS; ADConnectDump excluded; kerbrute
+gated-to-non-password-if-ever-included → cut instead; Gophish v0.12.1 platform
+ZIP + per-engagement SQLite + explicit 127.0.0.1 listener; phishing approval
+bound to exact recipients/content/sender and invalidated on any change; local
+drill incapable of external delivery) is the spec this build implements.
+
+**P1 toolset — roadrecon + certipy-ad (recon only), all MIT:**
+
+    /opt/p1venv (image python 3.12) — de-risked in the live container:
+      roadlib==1.7.0  roadrecon==2.0.0  certipy-ad==5.1.0
+    receipts (in-container, python 3.12):
+      certipy --help          -> rc=0, "Certipy v5.1.0"
+      roadrecon --help        -> rc=0, subcommands:
+                                 "azgather,azdump,azdumpadmin,azdumpapp,azdumpclient,
+                                  iggather,pimgather"
+    CUTS and why (each verified, not assumed):
+      roadtx 1.22.1  — imports signxml -> OpenSSL.crypto.verify (removed from
+                       modern pyOpenSSL): import break on image python 3.12 at
+                       roadtools/roadtx/federation.py:43; it is the token-
+                       attack/transaction side, not recon. Measured break, not
+                       a guess.
+      kerbrute 1.0.3 — source-only release (no dist); password-attack surface;
+                       redundant with the impacket already baked.
+      NetExec 1.5.1  — source-only; post-exploitation dep tree (lsassy,
+                       pypykatz, bloodhound-ce) — wrong scope for recon/assess.
+      AzureHound     — source-only; redundant with roadrecon for Entra recon.
+      ADConnectDump  — extraction (dumping AD FS / AAD Connect artifacts), not
+                       enumeration. Excluded per Yoshi condition.
+      Rubeus         — Windows-only; no wine in the default lane.
+    Recon-only boundary is skill-enforced (forbidden subcommands named in
+    skills/identity-entra-oauth), NOT code-gated: the lane ships the binary and
+    the skill refuses roadrecon auth/gather/dump and certipy forge/relay/req.
+    This is recorded as the honest boundary — it is not a mechanical guard.
+    Receipt: no live-tenant run (no tenant owned); venv + entry-point verified
+    in-container only.
+
+**P2 toolset — Gophish 0.12.1 behind the phishctl fail-closed wrapper:**
+
+    gophish-v0.12.1-linux-64bit.zip sha256
+      44f598c1eeb72c3b08fa73d57049022d96cea2872283b87a73d21af78a2c6d47
+      (release URL re-verified byte-identical before the Dockerfile download
+       was written — the original `gophish-0.12.1-…` name 404s; the real asset
+       carries a `v` prefix)
+    flat zip -> /opt/gophish; chmod 0755 gophish; ( cd /opt/gophish &&
+      ./gophish --version ) -> "0.12.1"
+    phishctl: the only path to gophish (raw binary not on PATH). The image
+      ships no config/data; gophish only runs when `phishctl start` writes a
+      per-engagement loopback config + fresh SQLite + random admin token.
+      Send boundary (mechanically fail-closed):
+        - non-loopback smtp-add without owner approval -> rc=2, exact diag
+        - campaign-create: loopback profile = drill mode (no approval, cannot
+          leave the box); non-loopback = approval file must match sha256 of the
+          EXACT recipients + sender + content recomputed from live server state
+          (any change invalidates it mechanically)
+
+**P2 phishctl gate matrix — 13/13 ALL-GATES-PASS (final, in the baked image
+`594ffa64bc4b`, image python 3.12, Gophish 0.12.1, baked `phishctl`):**
+
+    01 start: gophish up, loopback-only config                 PASS rc=0
+    02 smtp-add loopback: allowed (drill mode)                 PASS rc=0
+    03 smtp-add non-loopback NO approval: REFUSED              PASS rc=2 "requires --approval FILE"
+    04 smtp-add non-loopback WITH matching approval: allowed   PASS rc=0
+    05 smtp-add non-loopback WRONG-host approval: REFUSED      PASS rc=2 (smtp_host != requested)
+    06 api POST /api/smtp/ bypass non-loopback: REFUSED        PASS rc=2 "requires --approval FILE"
+    07 api GET /api/campaigns/: passes through                 PASS rc=0
+    08 campaign-create missing file: usage                     PASS rc=3
+    09 campaign-create loopback smtp: allowed (drill)          PASS rc=0 "drill mode, no approval required"
+    10 drill mail actually delivered to local sink             PASS rc=0 (ground truth, sink capture)
+    11 campaign-create non-loopback NO approval: REFUSED       PASS rc=2 "owner approval required"
+    12 campaign-create with stale/wrong approval hashes: REFUSED PASS rc=2 "mismatch"
+    13 approval-hash: prints hash triple                       PASS rc=0
+    result: P2 phishctl matrix: 13/13 PASS  -> ALL-GATES-PASS
+
+    durable receipt: receipts/p2-phishing-gophish-matrix-2026-11-28.log
+    delivery proof (local sink, 127.0.0.1:2525 — the only egress the drill
+    creates, so external delivery is structurally impossible):
+      MAIL FROM:<d@arTEXT.local>  RCPT TO:<r1@arTEXT.local>  Subject: s1  X-Mailer: gophish
+
+**P1 identity-entra-oauth matrix — 12/12 ALL-GATES-PASS (in the baked image
+`594ffa64bc4b`):**
+
+    01 roadrecon on PATH                                  PASS
+    01 certipy on PATH                                    PASS
+    02 roadlib==1.7.0 pinned                              PASS
+    03 roadrecon==2.0.0 pinned                            PASS
+    04 certipy-ad==5.1.0 pinned                           PASS
+    05 roadrecon azgather (Entra recon)                   PASS
+    06 roadrecon iggather (Identity Governance recon)     PASS
+    07 roadrecon pimgather (PIM recon)                    PASS
+    08 certipy v5.1.0 banner                              PASS
+    09 certipy find (read-only ADCS)                      PASS
+    10 roadtx NOT installed (cut — token-attack side)     PASS (import fails)
+    11 certipy forge present (attack-side — skill forbids) PASS (honest boundary, not stripped)
+    12 certipy relay present (attack-side — skill forbids) PASS (honest boundary, not stripped)
+    result: P1 identity-entra-oauth matrix: 12/12 PASS -> ALL-GATES-PASS
+
+    durable receipt: receipts/p1-identity-entra-oauth-matrix-2026-11-28.log
+
+**Image rebuild — `594ffa64bc4b` (from `7326f910f9c3`), build-time assertions all
+green in the Docker build log:** `P1 bake: roadrecon 2.0.0 + certipy-ad 5.1.0
+answer (recon only)`, `phishctl gate check: non-loopback refused rc=2, loopback ok
+rc=0 (fail-closed live)`, `P2 bake: gophish 0.12.1 + phishctl live (gate
+active)`. The `gophish --version` assertion writes to stderr, so the build
+assertion merges it (`2>&1`) before the pipe — the first build attempt without
+the merge failed on that line and was caught, not shipped. Container recreated
+on the new image; `/api/health` `{"ok":true}`, `/api/ready` `{"ready":true}`,
+0 active tasks before the swap (checked via admin JWT on the running service).
+Both new skill dirs present in the running container's `/app/skills`; host
+`go test ./server/ -run TestShippedSkillsParseCleanly` PASS with both new skills
+in the parse gate. Full code-package suite: server/agent/config/archivestore/
+cmd-artex all `ok` (no regression). Lanes: 24 -> 25 skill dirs.
+
+**Dockerfile blocks** (inserted after the az block, before Playwright): the P1
+venv + the P2 zip are baked with the same build-assertion discipline as the
+zap-cli/wpscan blocks — the build fails if `certipy --help`/`roadrecon --help`
+do not answer their pinned versions/subcommands, if `gophish --version` is not
+exactly 0.12.1, if a bare `phishctl` is not rc=3, if an un-started `phishctl
+status` is not rc=4 (fail-closed, nothing served), and — the live gate check —
+if a throwaway engagement does not REFUSE a non-loopback smtp profile rc=2 with
+the exact diagnostic while allowing a loopback one rc=0. The gate is asserted
+at build time, not merely installed.
+
+**Known limits, stated plainly (receipt-based-claims rule, not stretched):**
+- P1: no live Entra/AD tenant owned by Dario — entry-point + venv verified
+  in-container only. A real tenant run is a per-engagement receipt, not a
+  build claim.
+- P2: the external-send approval path is verified for REFUSAL (hash mismatch,
+  no-approval) and for the exact diagnostic; a real external send was not
+  exercised by design (the drill's only egress is loopback). The gate's
+  allow-with-valid-approval branch is matrix-tested at the hash level, not with
+  live off-box delivery.

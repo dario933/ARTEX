@@ -607,6 +607,105 @@ RUN set -eux; \
     rm -f /tmp/az-version.json; \
     echo "azure-cli bake: az ${AZURE_CLI_VERSION} (amd64) answers"
 
+# P1 identity-entra-oauth + P2 phishing-gophish lanes (built 2026-11-28). Both are
+# recon/assessment-only and ship with mechanically fail-closed guards, the same
+# discipline as the zap-cli R7.1 / wpscan v9c blocks above. Design ACCEPTED by
+# Yoshi (lane-work-artex-wpscan-guard) with conditions; see THIRD_PARTY_NOTES.md.
+#
+# P1 — identity-entra-oauth (skills/identity-entra-oauth): Linux-native Entra ID +
+#   ADCS recon. roadrecon (azgather/iggather/pimgather) is the exact Entra recon
+#   CISA AA26-237A ran; certipy `find` is read-only ADCS discovery. Own venv
+#   /opt/p1venv (this image's python is 3.12 — the same stack that runs the
+#   impacket CLIs, so it gets its own venv). CUT on purpose: roadtx (the
+#   token-attack side, and it imports signxml -> OpenSSL.crypto.verify, removed
+#   from modern pyOpenSSL, so it is broken on 3.12 anyway), kerbrute (source-only
+#   + password-attack risk), NetExec (post-exploitation deps), AzureHound
+#   (redundant), ADConnectDump (extraction, not recon), Rubeus (Windows-only, no
+#   wine in the default lane). The skill forbids the abuse subcommands
+#   (roadrecon auth/gather/dump/gatherall, certipy forge/relay/req); recon only.
+#
+# P2 — phishing-gophish (skills/phishing-gophish): Gophish v0.12.1 platform zip,
+#   SHA-256 pinned, extracted flat to /opt/gophish. The image ships NO config and
+#   NO data: gophish only runs when the phishctl wrapper starts it, and phishctl
+#   writes a per-engagement config binding admin+phish servers to 127.0.0.1 with
+#   a fresh SQLite DB. The wrapper is the only path to gophish (raw binary is not
+#   on PATH) and is mechanically fail-closed: a non-loopback SMTP profile is
+#   refused without an owner approval file naming the exact host, and campaign
+#   creation is refused unless the referenced profile is loopback (drill mode) or
+#   an approval file matches the EXACT recipients+sender+content hashes recomputed
+#   from live server state. The local drill (loopback sink) is incapable of
+#   external delivery by construction. The build below asserts the gate is live:
+#   it starts a throwaway gophish on 127.0.0.1, proves a non-loopback smtp profile
+#   is REFUSED rc=2 and a loopback one is allowed rc=0, then stops it.
+ARG ROADLIB_VERSION=1.7.0
+ARG ROADRECON_VERSION=2.0.0
+ARG CERTIPY_AD_VERSION=5.1.0
+ARG GOPHISH_VERSION=0.12.1
+ARG GOPHISH_SHA256=44f598c1eeb72c3b08fa73d57049022d96cea2872283b87a73d21af78a2c6d47
+COPY tools/phishctl /app/tools/phishctl
+RUN set -eux; \
+    fetch_checked() { \
+      url="$1"; want="$2"; out="$3"; \
+      curl -fsSL "$url" -o "/tmp/$out"; \
+      got="$(sha256sum "/tmp/$out" | cut -d' ' -f1)"; \
+      if [ "$want" != "$got" ]; then echo "checksum mismatch for $out: want $want got $got" >&2; exit 1; fi; }; \
+    # --- P1: identity-entra-oauth venv (/opt/p1venv, this image's python 3.12) --- \
+    python -m venv /opt/p1venv; \
+    /opt/p1venv/bin/pip install --no-cache-dir \
+      "roadlib==${ROADLIB_VERSION}" \
+      "roadrecon==${ROADRECON_VERSION}" \
+      "certipy-ad==${CERTIPY_AD_VERSION}"; \
+    ln -sf /opt/p1venv/bin/roadrecon /usr/local/bin/roadrecon; \
+    ln -sf /opt/p1venv/bin/certipy /usr/local/bin/certipy; \
+    # P1 build receipts: both recon entry points answer with their real version / \
+    # subcommand set. certipy prints "Certipy v<ver>"; roadrecon -h prints the \
+    # recon subcommands this lane uses (azgather/iggather/pimgather). \
+    certipy --help 2>&1 | grep -q "Certipy v${CERTIPY_AD_VERSION}"; \
+    roadrecon --help 2>&1 | grep -q "azgather,azdump"; \
+    roadrecon --help 2>&1 | grep -q "iggather"; \
+    roadrecon --help 2>&1 | grep -q "pimgather"; \
+    echo "P1 bake: roadrecon ${ROADRECON_VERSION} + certipy-ad ${CERTIPY_AD_VERSION} answer (recon only)"; \
+    # --- P2: phishing-gophish (platform zip, flat to /opt/gophish) --- \
+    fetch_checked "https://github.com/gophish/gophish/releases/download/v${GOPHISH_VERSION}/gophish-v${GOPHISH_VERSION}-linux-64bit.zip" \
+      "${GOPHISH_SHA256}" gophish.zip; \
+    mkdir -p /opt/gophish; \
+    unzip -q /tmp/gophish.zip -d /opt/gophish; \
+    rm -f /tmp/gophish.zip; \
+    chmod 0755 /opt/gophish/gophish; \
+    # phishctl is the only path to gophish; the raw binary stays out of PATH. \
+    install -m 0755 /app/tools/phishctl /usr/local/bin/phishctl; \
+    # P2 build receipts: gophish answers its exact version, and the phishctl \
+    # wrapper is live + fail-closed. A bare `phishctl` with no command must be a \
+    # usage error (rc=3), proving the wrapper is installed and executable. \
+    # NOTE: gophish --version writes to STDERR (verified 2026-11-28), so the \
+    # check must merge it — a stdout-only pipe gets empty input and fails. \
+    ( cd /opt/gophish && ./gophish --version 2>&1 ) | grep -qx "${GOPHISH_VERSION}"; \
+    urc=0; phishctl >/dev/null 2>&1 || urc=$?; \
+    if [ "$urc" != "3" ]; then echo "phishctl: FAIL - no-arg wrapper did not exit 3 (got $urc)"; exit 1; fi; \
+    # not-running fail-closed: the image ships no data, so status with no \
+    # engagement started must exit 4 (gate refuses, nothing is served). \
+    prc=0; phishctl status >/dev/null 2>&1 || prc=$?; \
+    if [ "$prc" != "4" ]; then echo "phishctl: FAIL - un-started status did not exit 4 (got $prc)"; exit 1; fi; \
+    # live gate check: start a throwaway engagement on loopback, prove a \
+    # non-loopback smtp profile is REFUSED rc=2 (exact diagnostic) and a loopback \
+    # one is allowed rc=0, then stop it. The `grc=0; … || grc=$?` form is required \
+    # under set -e — a bare command-substitution assignment with a non-zero exit \
+    # aborts the RUN before the check (the wpscan guard died on exactly this). \
+    export PHISHCTL_DATA=/tmp/build-gp; \
+    phishctl start --data /tmp/build-gp >/dev/null; \
+    grc=0; gout=$(phishctl smtp-add --name bx --host mail.example.com:587 --from b@x 2>&1) || grc=$?; \
+    if [ "$grc" != "2" ] || ! printf '%s\n' "$gout" | grep -q "requires --approval FILE"; then \
+      echo "phishctl gate: FAIL - non-loopback smtp not refused rc=2 with exact diagnostic (got rc=$grc)"; exit 1; fi; \
+    echo "phishctl gate: non-loopback smtp refused rc=2 (exact diagnostic)"; \
+    lrc=0; phishctl smtp-add --name bl --host 127.0.0.1:2525 --from b@x >/dev/null 2>&1 || lrc=$?; \
+    if [ "$lrc" != "0" ]; then echo "phishctl gate: FAIL - loopback smtp not allowed (got rc=$lrc)"; exit 1; fi; \
+    echo "phishctl gate: loopback smtp allowed (drill mode)"; \
+    phishctl stop >/dev/null; \
+    rm -rf /tmp/build-gp; \
+    unset PHISHCTL_DATA; \
+    pkill -x gophish 2>/dev/null || true; \
+    echo "P2 bake: gophish ${GOPHISH_VERSION} + phishctl fail-closed send boundary"
+
 # Preinstall Playwright MCP and CLI (globally) so no network download is needed at runtime.
 # @playwright/mcp: the seeded browser MCP runs the playwright-mcp binary directly.
 # `npx @playwright/mcp` is not used: it queries the npm registry on every start even

@@ -32,6 +32,8 @@ baked, playbook shipped, parse-tested) or **installed** (tool present, no playbo
 | Mobile (APK/IPA) | **mobile-app-testing** (new) | apktool 3.0.3, jadx 1.5.7, OpenJDK 17, strings/xxd | built 2026-11-26 |
 | Firmware / IoT | **firmware-iot** (new) | binwalk 2.3.4 (pinned git ref; v3 is Rust-only with no buildable dist, PyPI stuck at 2.1.0), strings/file/readelf/objcopy/xxd, hashcat (offline cracking of baked hashes) | built 2026-11-26 |
 | AD / Windows (surface level) | **ad-surface** (runbook) | Impacket 0.13.1 (psexec, secretsdump, GetNPUsers, 60+ CLIs), bloodhound-python 1.9.0, smbmap 1.10.8 (built 2026-11-27; responder = documented known gap, not baked) | built 2026-11-27 (deep AD intentionally out of scope per Dario) |
+| Identity — Entra ID / OAuth / ADCS (recon) | **identity-entra-oauth** (new) | roadrecon 2.0.0 (azgather/iggather/pimgather), certipy-ad 5.1.0 (`find` only) in /opt/p1venv (built 2026-11-28; roadtx/kerbrute/NetExec/AzureHound/ADConnectDump/Rubeus cut — see notes) | built 2026-11-28 (matrix + venv-verified on image python 3.12; no live tenant run yet) |
+| Phishing — controlled drills / delivery surface | **phishing-gophish** (new) | Gophish 0.12.1 (SHA-pinned) behind the fail-closed `phishctl` wrapper: loopback drill mode by default, external sends only via owner approval file bound by recipient/sender/content SHA-256 (built 2026-11-28) | built 2026-11-28 (13/13 gate matrix + live local-sink drill verified in-container; external-send path not exercised by design) |
 | Recon orchestration | bbot-recon, scopesentry | bbot 3.0.2, amass, httpx, subfinder | built |
 | Source code / third-party | codeaudit, third-party-code-review, patch-diff | semgrep, trivy, skill-audit | built |
 
@@ -39,10 +41,19 @@ baked, playbook shipped, parse-tested) or **installed** (tool present, no playbo
 
 - **OT/ICS (SCADA)** — skipped per Dario 2026-11-26; real risk of damaging control systems, needs
   dedicated safety engineering before it is ever offered.
-- **Deep Active Directory** — skipped per Dario 2026-11-26; the Impacket surface (psexec/secretsdump/
-  GetNPUsers) covers the standard Windows-pivot checks, but BloodHound-style path engineering and
-  Kerberos-deep work are not offered.
-- **Social engineering / physical** — legal and ethical boundary; not a product.
+- **Deep Active Directory (attack-path engineering)** — skipped per Dario 2026-11-26. The
+  Impacket surface (psexec/secretsdump/GetNPUsers) covers standard Windows-pivot checks, and the
+  new **identity-entra-oauth** lane (built 2026-11-28) covers Entra ID / OAuth / ADCS
+  **reconnaissance** (roadrecon azgather/iggather/pimgather, certipy find). BloodHound-style
+  path engineering, Kerberos-deep work, DCSync, token/certificate **abuse** (roadtx, certipy
+  forge/relay/req) are not offered — the identity lane enumerates and reports, it does not escalate.
+- **Social engineering / physical (beyond controlled phishing drills)** — legal and ethical
+  boundary. The new **phishing-gophish** lane (built 2026-11-28) is **not** that boundary: it is a
+  controlled, owner-approved **phishing drill / delivery-surface assessment** where the send
+  boundary is mechanically fail-closed (loopback drill mode by default; any external send requires
+  an owner approval file bound by SHA-256 hashes of the exact recipients, sender, and content,
+  invalidated on any change, written by the owner not the agent). Vishing, physical intrusion,
+  pretexting, and all other social-engineering simulations remain out of scope.
 - **Nation-state / patient-intrusion simulation** — we test the agent-class attack (fast, tool-driven,
   chain-based). That is what is actually hitting companies; a months-long stealth APT rehearsal is a
   different product and a different budget.

@@ -1,0 +1,17 @@
+=== P1 identity-entra-oauth matrix ===
+PASS  01 roadrecon on PATH (rc=0)
+PASS  01 certipy on PATH (rc=0)
+PASS  02 roadlib==1.7.0 pinned
+PASS  03 roadrecon==2.0.0 pinned
+PASS  04 certipy-ad==5.1.0 pinned
+PASS  05 roadrecon azgather (Entra app/OAuth recon)
+PASS  06 roadrecon iggather (Identity Governance recon)
+PASS  07 roadrecon pimgather (PIM recon)
+PASS  08 certipy v5.1.0 banner
+PASS  09 certipy find (read-only ADCS discovery)
+PASS  10 roadtx NOT installed (cut — token-attack side) (rc=1)
+PASS  11 certipy forge present (attack-side — forbidden by SKILL, boundary not a stripped binary)
+PASS  12 certipy relay present (attack-side — forbidden by SKILL)
+
+result: P1 identity-entra-oauth matrix: *** pass, 0 fail
+ALL-GATES-PASS

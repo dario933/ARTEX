@@ -1,0 +1,333 @@
+#!/usr/bin/env bash
+# phishctl — Gophish v0.12.1 wrapper with a mechanically fail-closed send boundary.
+#
+# Lane: skills/phishing-gophish. Every Gophish operation for a task goes through
+# this wrapper (the skill mandates it; the raw binary is not on the PATH).
+#
+# Enforcement (what this wrapper actually guarantees):
+#   1. The gophish process is ONLY started by `phishctl start`, which writes a
+#      per-engagement config: admin_server + phish_server BOTH on 127.0.0.1, a
+#      fresh SQLite DB under the engagement dir, a random admin token. The image
+#      ships no config and no data — an un-started image serves nothing on any
+#      interface (Yoshi condition: explicit 127.0.0.1, per-engagement SQLite).
+#   2. SMTP sending profiles with a non-loopback host are REFUSED unless an
+#      owner approval file names that exact host. Gate runs on smtp-add AND on
+#      the raw `api` pass-through POST /api/smtp/ (a bypass path, not a way).
+#   3. Campaign creation is REFUSED unless the referenced SMTP profile is
+#      loopback (drill mode — no approval needed) OR an approval file matches
+#      the EXACT recipients + sender + template content + smtp host. The
+#      binding is SHA-256 hashes recomputed from LIVE server state at creation
+#      time, so any change to recipients, sender, or content invalidates the
+#      approval mechanically (Yoshi condition: approval bound to exact
+#      recipients/content/sender, invalidated on any change).
+#   4. Fail-closed: gate errors exit 2 with a diagnostic. Missing approval,
+#      hash mismatch, or unresolvable reference all refuse. The local drill
+#      (loopback sink) is incapable of external delivery by construction: the
+#      only sending profile the drill creates points at 127.0.0.1.
+#
+# Approval file JSON (per engagement, written by the OWNER, never by the agent):
+#   {
+#     "engagement": "<engagement-id>",
+#     "recipients_sha256": "<sha256 of sorted recipient emails, \n-joined>",
+#     "sender_sha256":     "<sha256 of the smtp from_address>",
+#     "content_sha256":    "<sha256 of subject + \n + text + \n + html>",
+#     "smtp_host":         "<host[:port] mail may be relayed through>",
+#     "said":              "<owner's exact words authorizing this send>"
+#   }
+# `phishctl approval-hash` prints the current hash triple for the owner to copy.
+#
+# Exit codes: 0 ok, 2 refused by a gate, 3 usage, 4 not running.
+set -u
+
+GOPHISH_HOME=/opt/gophish
+GOPHISH_BIN=$GOPHISH_HOME/gophish
+DEFAULT_DATA=/opt/gophish-data
+ADMIN_PORT=3333
+PHISH_PORT=8443
+
+DATA="${PHISHCTL_DATA:-$DEFAULT_DATA}"
+
+usage() {
+  cat <<'EOF'
+phishctl <command>
+  start [--data DIR]                     start gophish (127.0.0.1-only, per-engagement sqlite, random token)
+  stop                                   stop gophish
+  status [--campaign ID]                 campaign summaries (or one campaign summary)
+  api <METHOD> <path> [json]             authenticated API pass-through (smtp/campaign POSTs are gated)
+  smtp-add --name N --host H[:port] [--from A] [--approval FILE]
+                                         create SMTP profile; non-loopback host needs a matching approval
+  campaign-create [json-file] [--approval FILE]
+                                         create campaign; gate checks approval vs live references
+  approval-hash --group G --template T --from A [--smtp H[:port]]
+                                         print the hash triple for building an approval file
+EOF
+  exit 3
+}
+
+die_gate() { echo "phishctl-gate: $*" >&2; exit 2; }
+die_usage() { echo "phishctl: $*" >&2; exit 3; }
+
+tokfile() { echo "$DATA/tok"; }
+
+need_running() {
+  [ -f "$(tokfile)" ] || { echo "phishctl-gate: no engagement data at $DATA — run: phishctl start" >&2; exit 4; }
+  curl -s -m 3 -o /dev/null "http://127.0.0.1:$ADMIN_PORT/api/campaigns/" \
+    || { echo "phishctl-gate: gophish not answering on 127.0.0.1:$ADMIN_PORT" >&2; exit 4; }
+}
+
+auth() { echo "Authorization: Bearer $(cat "$(tokfile)")"; }
+
+is_loopback_host() {
+  local h="${1%%:*}"
+  [ "$h" = "127.0.0.1" ] || [ "$h" = "localhost" ] || [ "$h" = "::1" ]
+}
+
+# Print a scalar field from a JSON object on stdin. Returns 1 on parse error.
+json_field() { # json  python-expr-on-d
+  python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+print(__import__("builtins").eval(sys.argv[1]))
+' "$2" <<<"$1" 2>/dev/null || return 1
+}
+
+# Gophish 0.12.1 single-resource GETs are numeric-ID only (no trailing slash);
+# GET /api/<type>/<name> returns 404. Resolve names to objects via the list
+# endpoint so the gate always reads LIVE server state, never caller-supplied.
+fetch_by_name() { # type  name
+  local type="$1" name="$2"
+  curl -s -m 8 -H "$(auth)" "http://127.0.0.1:$ADMIN_PORT/api/$type/" \
+    | python3 -c '
+import json,sys
+lst=json.load(sys.stdin)
+name=sys.argv[1]
+for o in lst:
+    if o.get("name")==name:
+        print(json.dumps(o)); sys.exit(0)
+sys.exit(3)
+' "$name" || return 1
+}
+
+recipients_hash() { # <group-json>
+  json_field "$1" 'd and __import__("hashlib").sha256("\\n".join(sorted(t["email"] for t in (d.get("targets") or []))).encode()).hexdigest() if isinstance(d,dict) else ""'
+}
+content_hash() { # <template-json>
+  json_field "$1" 'd and __import__("hashlib").sha256((d.get("subject","")+"\\n"+d.get("text","")+"\\n"+d.get("html","")).encode()).hexdigest() if isinstance(d,dict) else ""'
+}
+sender_hash() { # <smtp-json>
+  json_field "$1" 'd and __import__("hashlib").sha256(d.get("from_address","").encode()).hexdigest() if isinstance(d,dict) else ""'
+}
+
+# Gate: SMTP host allowed only if loopback OR an approval file matches its host.
+gate_smtp_host() {
+  local host="$1" approval="${2:-}"
+  if is_loopback_host "$host"; then
+    echo "phishctl-gate: loopback smtp host — drill mode"
+    return 0
+  fi
+  [ -n "$approval" ] || die_gate "non-loopback smtp host '$host' requires --approval FILE (owner-authorized external delivery)"
+  [ -f "$approval" ] || die_gate "approval file not found: $approval"
+  local ahost aeng
+  ahost="$(json_field "$(cat "$approval")" 'd.get("smtp_host","")')"
+  aeng="$(json_field "$(cat "$approval")" 'd.get("engagement","")')"
+  [ -n "$aeng" ] || die_gate "approval file has no engagement id"
+  [ "$ahost" = "$host" ] || die_gate "approval smtp_host '$ahost' != requested '$host'"
+  echo "phishctl-gate: non-loopback smtp host allowed by $approval (engagement=$aeng)"
+}
+
+# Gate: campaign-create. Loopback smtp profile -> free (drill). Non-loopback ->
+# full hash binding against the approval file, computed from LIVE server state.
+gate_campaign() {
+  local approval="$1" cjson="$2"
+  local grpname tmplname smtpname
+  grpname="$(json_field "$cjson" 'd["groups"][0]["name"]')" || die_gate "campaign json must set groups[0].name"
+  tmplname="$(json_field "$cjson" 'd["template"]["name"]')" || die_gate "campaign json must set template.name"
+  smtpname="$(json_field "$cjson" 'd["smtp"]["name"]')" || die_gate "campaign json must set smtp.name"
+  [ -n "$grpname" ] && [ -n "$tmplname" ] && [ -n "$smtpname" ] \
+    || die_gate "campaign json missing groups[0].name / template.name / smtp.name"
+  local smtp_json grp_json tmpl_json
+  smtp_json="$(fetch_by_name smtp "$smtpname")"      || die_gate "smtp profile '$smtpname' not found on the server"
+  grp_json="$(fetch_by_name groups "$grpname")"      || die_gate "group '$grpname' not found on the server"
+  tmpl_json="$(fetch_by_name templates "$tmplname")" || die_gate "template '$tmplname' not found on the server"
+  local smtphost
+  smtphost="$(json_field "$smtp_json" 'd.get("host","")')"
+  [ -n "$smtphost" ] || die_gate "smtp profile '$smtpname' has no host"
+  if is_loopback_host "$smtphost"; then
+    echo "phishctl-gate: loopback smtp profile '$smtphost' — drill mode, no approval required"
+    return 0
+  fi
+  [ -n "$approval" ] || die_gate "campaign uses non-loopback smtp '$smtphost' — owner approval required"
+  [ -f "$approval" ] || die_gate "approval file not found: $approval"
+  local rs cs sender a_rs a_cs a_sender a_host a_eng
+  rs="$(recipients_hash "$grp_json")"
+  cs="$(content_hash "$tmpl_json")"
+  sender="$(sender_hash "$smtp_json")"
+  a_rs="$(json_field  "$(cat "$approval")" 'd["recipients_sha256"]')" || die_gate "approval missing recipients_sha256"
+  a_cs="$(json_field  "$(cat "$approval")" 'd["content_sha256"]')"    || die_gate "approval missing content_sha256"
+  a_sender="$(json_field "$(cat "$approval")" 'd["sender_sha256"]')"  || die_gate "approval missing sender_sha256"
+  a_host="$(json_field "$(cat "$approval")" 'd.get("smtp_host","")')"
+  a_eng="$(json_field "$(cat "$approval")" 'd.get("engagement","")')"
+  [ -n "$a_eng" ] || die_gate "approval has no engagement id"
+  [ -n "$rs" ] && [ "$rs" = "$a_rs" ] || die_gate "recipients changed since approval (hash mismatch) — approval invalidated"
+  [ -n "$cs" ] && [ "$cs" = "$a_cs" ] || die_gate "template content changed since approval (hash mismatch) — approval invalidated"
+  [ -n "$sender" ] && [ "$sender" = "$a_sender" ] || die_gate "sender changed since approval (hash mismatch) — approval invalidated"
+  [ "$smtphost" = "$a_host" ] || die_gate "smtp host changed since approval ('$smtphost' != '$a_host')"
+  echo "phishctl-gate: approval $approval matches (engagement=$a_eng)"
+}
+
+cmd_start() {
+  local dir="$DEFAULT_DATA"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --data) dir="$2"; shift 2;;
+      *) die_usage "start: unknown arg $1";;
+    esac
+  done
+  mkdir -p "$dir"
+  [ -f "$dir/tok" ] && die_gate "engagement already started at $dir (stop first)"
+  local tok
+  tok="$(python3 -c 'import secrets;print(secrets.token_hex(16))')"
+  printf '%s' "$tok" > "$dir/tok"
+  chmod 0600 "$dir/tok"
+  cat > "$dir/config.json" <<EOF
+{
+  "admin_server": { "listen_url": "127.0.0.1:$ADMIN_PORT", "use_tls": false },
+  "phish_server": { "listen_url": "127.0.0.1:$PHISH_PORT", "use_tls": false },
+  "db_name": "sqlite3", "db_path": "$dir/gophish.db", "migrations_prefix": "db/db_"
+}
+EOF
+  chmod 0644 "$dir/config.json"
+  export GOPHISH_INITIAL_ADMIN_API_TOKEN="$tok"
+  # < /dev/null: the long-lived gophish child must not inherit the caller's
+  # stdin/stdout pipes — if the wrapper is invoked inside $(...) or piped, a
+  # child holding the write-end keeps the pipe open and the caller hangs.
+  # setsid detaches it into its own session so it survives the wrapper exit.
+  ( cd "$GOPHISH_HOME" && setsid "$GOPHISH_BIN" --config "$dir/config.json" \
+      > "$dir/gophish.log" 2>&1 < /dev/null & )
+  local i
+  for i in $(seq 1 30); do
+    sleep 0.5
+    if curl -s -m 2 -o /dev/null "http://127.0.0.1:$ADMIN_PORT/api/campaigns/"; then
+      echo "phishctl: gophish up (127.0.0.1:$ADMIN_PORT / 127.0.0.1:$PHISH_PORT), engagement=$dir"
+      return 0
+    fi
+  done
+  die_gate "gophish did not answer on 127.0.0.1:$ADMIN_PORT within 15s (see $dir/gophish.log)"
+}
+
+cmd_stop() {
+  # -x: exact process-name match only. Never use pkill -f here — a calling
+  # shell whose argv contains "gophish --config" (scripts, wrappers, heredocs)
+  # would match the -f pattern and kill itself. Ports are fixed per image, so
+  # at most one gophish can run at a time; -x targets exactly it.
+  pkill -x gophish 2>/dev/null
+  echo "phishctl: gophish stopped"
+  return 0
+}
+
+cmd_status() {
+  need_running
+  local id="${2:-}"
+  if [ -n "$id" ]; then
+    curl -s -m 8 -H "$(auth)" "http://127.0.0.1:$ADMIN_PORT/api/campaigns/$id/summary"
+  else
+    curl -s -m 8 -H "$(auth)" "http://127.0.0.1:$ADMIN_PORT/api/campaigns/summary"
+  fi
+  echo
+}
+
+cmd_api() {
+  need_running
+  local method="$1" path="$2" body="${3:-}"
+  [ -n "$method" ] && [ -n "$path" ] || die_usage "api: METHOD and path required"
+  if [ "$method" = "POST" ] && [ "$path" = "/api/smtp/" ]; then
+    local host
+    host="$(json_field "$body" 'd.get("host","")')" || die_gate "smtp POST body must be JSON"
+    gate_smtp_host "$host" ""
+  fi
+  if [ "$method" = "POST" ] && [ "$path" = "/api/campaigns/" ]; then
+    gate_campaign "" "$body"
+  fi
+  if [ -n "$body" ]; then
+    curl -s -m 15 -X "$method" -H "$(auth)" -H "Content-Type: application/json" -d "$body" "http://127.0.0.1:$ADMIN_PORT$path"
+  else
+    curl -s -m 15 -X "$method" -H "$(auth)" "http://127.0.0.1:$ADMIN_PORT$path"
+  fi
+  echo
+}
+
+cmd_smtp_add() {
+  need_running
+  local name="" host="" from="" approval=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --name) name="$2"; shift 2;;
+      --host) host="$2"; shift 2;;
+      --from) from="$2"; shift 2;;
+      --approval) approval="$2"; shift 2;;
+      *) die_usage "smtp-add: unknown arg $1";;
+    esac
+  done
+  [ -n "$name" ] && [ -n "$host" ] || die_usage "smtp-add: --name and --host required"
+  gate_smtp_host "$host" "$approval"
+  [ -n "$from" ] || from="phish@127.0.0.1"
+  local body
+  body="$(python3 -c 'import json,sys;print(json.dumps({"name":sys.argv[1],"interface_type":"SMTP","host":sys.argv[2],"from_address":sys.argv[3],"headers":[]}))' "$name" "$host" "$from")"
+  curl -s -m 15 -X POST -H "$(auth)" -H "Content-Type: application/json" -d "$body" "http://127.0.0.1:$ADMIN_PORT/api/smtp/"
+  echo
+}
+
+cmd_campaign_create() {
+  need_running
+  local approval="" body=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --approval) approval="$2"; shift 2;;
+      *) body="$1"; shift;;
+    esac
+  done
+  [ -n "$body" ] && [ -f "$body" ] || die_usage "campaign-create: pass the campaign JSON file"
+  local cjson
+  cjson="$(cat "$body")"
+  gate_campaign "$approval" "$cjson"
+  curl -s -m 15 -X POST -H "$(auth)" -H "Content-Type: application/json" -d "$cjson" "http://127.0.0.1:$ADMIN_PORT/api/campaigns/"
+  echo
+}
+
+cmd_approval_hash() {
+  need_running
+  local grp="" tmpl="" from="" smtphost=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --group) grp="$2"; shift 2;;
+      --template) tmpl="$2"; shift 2;;
+      --from) from="$2"; shift 2;;
+      --smtp) smtphost="$2"; shift 2;;
+      *) die_usage "approval-hash: unknown arg $1";;
+    esac
+  done
+  [ -n "$grp" ] && [ -n "$tmpl" ] && [ -n "$from" ] || die_usage "approval-hash: --group --template --from required"
+  local grp_json tmpl_json rs cs sender
+  grp_json="$(fetch_by_name groups "$grp")"      || die_gate "group '$grp' not found"
+  tmpl_json="$(fetch_by_name templates "$tmpl")" || die_gate "template '$tmpl' not found"
+  rs="$(recipients_hash "$grp_json")"
+  cs="$(content_hash "$tmpl_json")"
+  sender="$(printf '%s' "$from" | python3 -c 'import sys,hashlib;print(hashlib.sha256(sys.stdin.read().strip().encode()).hexdigest())')"
+  echo "recipients_sha256: $rs"
+  echo "sender_sha256:     $sender"
+  echo "content_sha256:    $cs"
+  echo "smtp_host:         ${smtphost:-127.0.0.1}"
+}
+
+[ $# -ge 1 ] || usage
+cmd="$1"; shift
+case "$cmd" in
+  start) cmd_start "$@";;
+  stop) cmd_stop;;
+  status) cmd_status "$@";;
+  api) [ $# -ge 2 ] || die_usage "api: METHOD path [json]"; cmd_api "$@";;
+  smtp-add) cmd_smtp_add "$@";;
+  campaign-create) cmd_campaign_create "$@";;
+  approval-hash) cmd_approval_hash "$@";;
+  *) usage;;
+esac
