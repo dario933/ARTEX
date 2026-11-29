@@ -17,25 +17,26 @@ baked, playbook shipped, parse-tested) or **installed** (tool present, no playbo
 
 ## Catalog
 
-| Class | Lane (skills/) | Tools | Status (2026-11-26) |
+| Class | Lane (skills/) | Tools | Status (2026-11-29) |
 |---|---|---|---|
 | Web apps / APIs | api-recon, api-security, web-authz-session | nuclei 89K+ templates, httpx, subfinder, katana, ffuf, dalfox, sqlmap, nikto, whatweb, semgrep, zap 2.17.0 (built 2026-11-27) | live-run 2026-11-27 (dmeomaha.com, task #4) |
 | WordPress | wordpress-recon | 89K Wordfence nuclei templates, nuclei, wpscan 3.8.28 (built 2026-11-27) | live-run 2026-11-27 (dmeomaha.com, task #4) |
 | BaaS backends (Base44/Supabase/Firebase) | baas-platform-recon | JS-bundle key extraction, PostgREST probes | live-run 2026-11-27 (dmeomaha.com, task #4) |
-| TLS / browser-facing config | tls-config-baseline | testssl.sh, nmap ssl scripts | live-run 2026-11-27 (dmeomaha.com, task #4) |
+| TLS / browser-facing config | tls-config-baseline | testssl.sh, nmap ssl scripts | live-run 2026-11-27 (dmeomaha.com, task #4) + offline drill 2026-11-29 (loopback TLS, grade T, 7 findings — P3 matrix) |
 | LLM jailbreak / prompt injection | (runbook) | garak (vendored), Strix 1.7.1 (scanbox, verified running) | tool-verified; no target run yet |
 | Agent toolchain (MCP client configuration) | [mcp-config-review](skills/mcp-config-review/SKILL.md) | Offline checker for HTTP URLs and wildcard tool approvals in operator-supplied redacted exports; no server connections. Separate vendor tools: agentshield, mcp-shodan (not invoked). | Offline only; runtime permissions not assessed |
 | Agent playbooks / skill files | skill-audit | SkillSpector, semgrep | built (used on ARTEX's own skills) |
-| Cloud (AWS/GCP/Azure) | **cloud-recon** (new) | aws cli v2 2.42.4, gcloud 594.0.1, trivy config, prowler 5.52.0, scout-suite 5.14.0, checkov 3.4.11, pacu 1.7.0 (built 2026-11-27) | built 2026-11-27 |
-| CI/CD + git + pipeline secrets | **cicd-git-secrets** (new) | gitleaks 8.30.1, trufflehog 3.100.1, trivy, semgrep, gh | built 2026-11-26 |
+| Cloud (AWS/GCP/Azure) | **cloud-recon** (new) | aws cli v2 2.42.4, gcloud 594.0.1, trivy config, prowler 5.52.0, scout-suite 5.14.0, checkov 3.4.11, pacu 1.7.0 (built 2026-11-27) | built 2026-11-27 + IaC drill 2026-11-29 (checkov public-S3 → 8 failed; live AWS half needs client creds) |
+| CI/CD + git + pipeline secrets | **cicd-git-secrets** (new) | gitleaks 8.30.1, trufflehog 3.100.1, trivy, semgrep (gh referenced by playbook but NOT baked) | built 2026-11-26 + offline drill 2026-11-29 (gitleaks caught planted slack-bot-token) |
 | Kubernetes / containers | **k8s-cluster-audit** (new) | helm 3.18.6, kube-hunter 0.6.8, trivy image, K8s API (no baked kubectl — see note) | built 2026-11-26 |
-| Mobile (APK/IPA) | **mobile-app-testing** (new) | apktool 3.0.3, jadx 1.5.7, OpenJDK 17, strings/xxd | built 2026-11-26 |
-| Firmware / IoT | **firmware-iot** (new) | binwalk 2.3.4 (pinned git ref; v3 is Rust-only with no buildable dist, PyPI stuck at 2.1.0), strings/file/readelf/objcopy/xxd, hashcat (offline cracking of baked hashes) | built 2026-11-26 |
+| Mobile (APK/IPA) | **mobile-app-testing** (new) | apktool 3.0.3, jadx 1.5.7, OpenJDK 17, strings/xxd | built 2026-11-26 + tool-present 2026-11-29 (apktool 3.0.3/smali 3.0.9; needs a real signed APK to drill) |
+| Firmware / IoT | **firmware-iot** (new) | binwalk 2.3.4 (pinned git ref; v3 is Rust-only with no buildable dist, PyPI stuck at 2.1.0), strings/file/readelf/objcopy/xxd, hashcat (offline cracking of baked hashes) | built 2026-11-26 + offline drill 2026-11-29 (binwalk signature + `--run-as=root` extract of planted rootfs tgz; baked secrets recovered) |
 | AD / Windows (surface level) | **ad-surface** (runbook) | Impacket 0.13.1 (psexec, secretsdump, GetNPUsers, 60+ CLIs), bloodhound-python 1.9.0, smbmap 1.10.8 (built 2026-11-27; responder = documented known gap, not baked) | built 2026-11-27 (deep AD intentionally out of scope per Dario) |
 | Identity — Entra ID / OAuth / ADCS (recon) | **identity-entra-oauth** (new) | roadrecon 2.0.0 (azgather/iggather/pimgather), certipy-ad 5.1.0 (`find` only) in /opt/p1venv (built 2026-11-28; roadtx/kerbrute/NetExec/AzureHound/ADConnectDump/Rubeus cut — see notes) | built 2026-11-28 (matrix + venv-verified on image python 3.12; no live tenant run yet) |
 | Phishing — controlled local drills | **phishing-gophish** | Gophish 0.12.1 behind `phishctl` | Local-sink drill only. External delivery is outside accepted scope, including with an approval file. |
-| Recon orchestration | bbot-recon, scopesentry | bbot 3.0.2, amass, httpx, subfinder | built |
-| Source code / third-party | codeaudit, third-party-code-review, patch-diff | semgrep, trivy, skill-audit | built |
+| **Gated exploit (v1)** | **gated-exploit** | exploitctl (gate + registry=http-probe) + gxmock loopback drill sink, baked in image | 21/21 tests 2026-11-29 (baked tools, live container + fresh image). Off-box needs SHA-256-bound owner approval; STOP refuses before child born. Not a fire-and-forget lane. |
+| Recon orchestration | bbot-recon, scopesentry | bbot 3.0.2, amass, httpx, subfinder | built + tool-present 2026-11-29 (bbot 3.0.2; subdomain/takeover modules need an authorized domain) |
+| Source code / third-party | codeaudit, third-party-code-review, patch-diff | semgrep, trivy, skill-audit | built + offline drill 2026-11-29 (semgrep local pack + custom rule → 1 blocking on planted os.system injection) |
 
 ## Out of scope (by decision, not by gap)
 
@@ -56,6 +57,7 @@ baked, playbook shipped, parse-tested) or **installed** (tool present, no playbo
 
 ## Notes
 
+- **gh (GitHub CLI)** is referenced by the cicd-git-secrets playbook but **not baked** (confirmed 2026-11-29, `command -v gh` = MISSING). Install per-engagement when a job needs PR/branch context; the offline gitleaks/trufflehog/trivy/semgrep path does not need it.
 - **kubectl** is not baked: `dl.k8s.io` retired the kubectl binary (404 for every version tested,
   including v1.31) and the k8s apt index is unreachable from this network's egress. The k8s lane runs
   on the Kubernetes REST API (any in-scope kubeconfig or in-cluster service account) plus kube-hunter

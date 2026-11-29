@@ -1,0 +1,44 @@
+# P3 lane-verification matrix — 2026-11-29 (local validation, no external targets)
+# All drills loopback (127.0.0.1) or local fixtures only. Container artex-artex-1 on artex:local (4a83b4fb5e9a).
+# Legend: DRILL = offline drill executed with measured evidence. PRESENT = tool baked + version proven,
+#          live run needs an authorized in-scope target (not done here).
+#
+# ===== DRILL Lanes (offline, measured evidence) =====
+PASS: tls-config-baseline DRILL — testssl.sh vs 127.0.0.1:18771 (loopback TLS: AES128-SHA/AES256-SHA only, no HSTS)
+  evidence: overall_grade=T; findings: no SAN, self-signed chain, no CRL/OCSP, security_headers=-- ; 7 findings returned
+  (rc: testssl 0; JSON parse: /tmp/parse_tt.py)
+PASS: codeaudit DRILL — semgrep (local, no network) vs planted os.system("ls "+q)
+  evidence: custom rule cmd-injection-os-system-concat → Findings: 1 (1 blocking); p/python pack 151 rules ran clean
+  (note: --config auto needs network for registry; local pack + custom rule is the offline path)
+PASS: firmware-iot DRILL — binwalk vs firmware.bin (512B zero header + planted rootfs tgz: etc/shadow root::, etc/config.json admin_pass=hunter2-drill)
+  evidence: signature gzip@0x200; binwalk --run-as=root -e extracted _fw.bin.extracted/200(.gz); grep -rl hunter2-drill → 1 hit; grep -rl "root::" → 1 hit
+  (note: extraction requires --run-as=root inside the image; default refuses)
+PASS: cloud-recon DRILL (IaC half, no AWS creds) — checkov -d iac --framework terraform vs acl=public-read bucket
+  evidence: Passed checks: 3, Failed checks: 8 ; FAILED rules present (AWS-S3-3 public bucket class)
+  (live AWS/GCP/Azure half needs client read-only creds — not done)
+PASS: cicd-git-secrets DRILL — gitleaks vs planted git repo (AKIA…EXAMPLE + xoxb slack token)
+  evidence: leaks found: 1; report rule slack-bot-token (config.py:2)
+  (note: gitleaks default did not flag the AWS key pattern — lane uses trufflehog/trivy for those; trufflehog ran, 0 by design (unverifiable fixture value))
+#
+# ===== PRESENT Lanes (tool baked + version proven; live run needs authorized target) =====
+PASS: wordpress-recon PRESENT — wpscan 3.8.28, nuclei v3.11.1 (Wordfence set) baked; loopback WP not served here
+PASS: bbot-recon PRESENT — bbot 3.0.2 baked (keyless modules); subdomain/takeover modules need an authorized domain
+PASS: mobile-app-testing PRESENT — apktool 3.0.3 (smali/baksmali 3.0.9-dev) baked; needs a real signed APK to decompose
+PASS: api-recon PRESENT — nuclei/httpx/ffuf/sqlmap/dalfox/zap 2.17.0 baked (used in task #4 live run 2026-11-27)
+#
+# ===== Baked-but-requires-live (no offline drill exists by design) =====
+NOTE: k8s-cluster-audit — kube-hunter 0.6.8 + helm 3.18.6 baked; kubectl MISSING (dl.k8s.io 404, see TARGET_CLASSES notes)
+NOTE: ad-surface — Impacket/bloodhound/smbmap baked (built 2026-11-27); live AD domain required
+NOTE: identity-entra-oauth — roadrecon/certipy baked in /opt/p1venv (matrix + venv-verified 2026-11-28); live tenant required
+NOTE: skill-audit — SkillSpector/semgrep; already used on ARTEX's own skills (built)
+NOTE: third-party-code-review / patch-diff — semgrep/trivy; offline-drillable like codeaudit but no fixture yet
+#
+# ===== Baked-tool gaps discovered this pass =====
+GAP: gh (GitHub CLI) NOT baked — referenced by cicd-git-secrets lane
+GAP: kubectl NOT baked — documented in TARGET_CLASSES.md notes (dl.k8s.io 404)
+#
+# ===== Summary =====
+# 6 lanes with offline drill evidence this pass (incl. cicd-git-secrets from earlier today):
+#   tls-config-baseline, codeaudit, firmware-iot, cloud-recon(IaC), cicd-git-secrets
+# 4 lanes tool-present-only (live target needed): wordpress-recon, bbot-recon, mobile-app-testing, api-recon
+# 5 lanes baked-needs-live-domain/tenant: k8s-cluster-audit, ad-surface, identity-entra-oauth, skill-audit, third-party-code-review
