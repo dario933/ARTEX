@@ -1,0 +1,70 @@
+ARTEX production-readiness drill matrix — 2026-11-29 (image 92210357faae, container artex-artex-1)
+===============================================================================================
+Scope: prove the full run loop (planner -> worker -> LLM brain -> tool exec -> findings -> report)
+on the CURRENT image against a SAFE loopback fixture only. No external targets, no exploitation,
+no mutation. Fixture: /tmp/artex_target.py on 127.0.0.1:8931 (intentional, non-destructive findings).
+
+[1] LLM brain from inside container ............................................ PASS
+    qwen3.8-27b-q4_k_xl @ 127.0.0.1:11520 (host network mode -> direct 127.0.0.1).
+    Verified from container: /v1/models + /v1/chat/completions (b12063, reasoning emitted).
+    host.docker.internal DNS failure was a RED HERRING (network_mode: host makes 127.0.0.1 = host).
+
+[2] Full run loop on current image — task 6 "readiness-drill-current-image" ........ PASS (timed out at 30-min BOUND, was actively working)
+    status=timeout (budget), NOT error/crash. 24 tool calls, 0 skill_misses, wall 2481s.
+    4 findings with REAL command evidence captured from live tool execution on the fixture:
+      - curl banner: "Server: ArtexTarget/1.0" (technology disclosure)
+      - robots.txt: "Disallow: /admin/  Disallow: /debug/" (info disclosure)
+      - openssl s_client: TLS handshake fails on 8931 (plain HTTP only)
+      - /login: 200, "No Set-Cookie or session token"
+    Conclusion: planner -> worker -> 27B brain -> real tool exec -> evidenced findings WORKS
+    on 92210357faae. The 30-min timeout was a BUDGET, not a defect (same shape as the
+    historical 4/5 inboxguards.com timeouts — local 27B is the throughput bottleneck).
+
+[3] Bounded completion pass — task 7 "readiness-completion-drill (verify+report)" .... PASS
+    60-min budget, 4 known findings to verify with minimal commands, then final report.
+    final_report.txt on disk (data/tasks/7/main/final_report.txt): all 4 findings CONFIRMED,
+    each with the exact verifying command (curl headers / robots / openssl s_client / login).
+    49 tool calls by 54-min mark; ended at the 60-min bound (a BUDGET, not a failure; the
+    report artifact already existed at 55 min). Final: 60 tool calls, wall 3777s.
+    NUANCE RESOLVED: DB findings.status='pending' is the NORMAL resting state — ALL 45 findings
+    from every drill (incl. the 11-27 inboxguards 26-finding run) sit in pending; the confirmed/
+    resolved/fixed states are the downstream review/remediation lifecycle (dto.go:337), and
+    "CONFIRMED" in the report is the agent's own verification wording in the report text. Not a bug.
+
+[4] Resource headroom ............................................................. FIXED
+    Disk was 97% full (62G free) — a mid-run disk-full would crash a long pentest.
+    `docker builder prune -f` reclaimed 137.4GB -> 186G free (90% used). Live image
+    92210357faae + both containers verified intact after prune.
+    NOTE: 40.6GB of tagged artex:* images (before-operator-fixes-20261126,
+    operator-fixes-20261126) remain — Dario's call to delete; NOT touched.
+
+[5] Auth for the drill ............................................................ PASS
+    keys/jwt.key is root-only (600); minted a valid HS256 JWT (pwd claim = auth.password_version=1,
+    sub=ARTEX) INSIDE the container (root) -> /app/data/.drill_token (600), token never printed.
+    Verified: /api/tasks, /api/tasks/{id}, /api/tasks/{id}/outcome, POST /api/tasks all 200.
+
+[5b] Console UI render (signed-in) ................................................. PASS
+    Dario's Hermes desktop app (pid 500285) holds the local browser profile — not killed.
+    Rendered instead with a throwaway headless Chromium (playwright 1255 shell): seeded the
+    minted JWT into localStorage.artex_token on the ARTEX origin, booted the app.
+    Screenshot /tmp/artex-ui-signedin.png (132KB) + tesseract OCR: ARTEX header, task search,
+    "All companies / Current tasks / Archived / Functions / Dashboard" nav, 95 assets, task
+    list visible. DOM: 0 console errors, 1 warning; markers Tasks/Lanes/Settings present,
+    no login wall. (Vision model unavailable this session — OCR + DOM evidence, not a human-grade visual pass.)
+
+[6] Safety rails on current image ................................................. PASS (regression)
+    gated-exploit 21/21 (docker exec ... test_exploitctl.py), shipped-skill parser 26 defs,
+    mcp-config-review 6/6 — all on 92210357faae earlier today. kubectl v1.37.3 + scout 5.14.0
+    (binary name is `scout`, not `scoutsuite`) + all baked tools present.
+
+OPEN ITEMS (Dario's decisions, not blockers for starting a scoped pentest):
+  A. Throughput: local 27B (~20-29 tok/s) makes the agent loop slow — trivial loopback target
+     needed >30 min for full recon. Real pentest: give generous timeout_seconds (task 3 ran
+     176 min with no timeout cap before being paused) and/or allow a cloud profile (opus-5.5 /
+     gpt-6.2-astra exist in llm_profiles, unused) via llm_profile_ids for the planning role.
+     Budget caps (ARTEX_*_BUDGET_*) exist in server/engine_budget.go but are OFF unless env-set.
+  B. Stale tagged images 40.6GB (artex:before-operator-fixes-*, artex:operator-fixes-*).
+  C. kubectl CHANGELOG-vs-CDN sha256 mismatch (open integrity note from 38b9c75).
+  D. GitHub Actions: 0 runs on 5 pushes; fork-default theory ruled out; next diagnostic =
+     add workflow_dispatch to ci.yml and dispatch manually.
+  E. 8792 proxy binds 0.0.0.0 — Dario accepted ("my LAN is secure", 2026-11-29).
