@@ -24,7 +24,7 @@ baked, playbook shipped, parse-tested) or **installed** (tool present, no playbo
 | BaaS backends (Base44/Supabase/Firebase) | baas-platform-recon | JS-bundle key extraction, PostgREST probes | live-run 2026-11-27 (dmeomaha.com, task #4) |
 | TLS / browser-facing config | tls-config-baseline | testssl.sh, nmap ssl scripts | live-run 2026-11-27 (dmeomaha.com, task #4) |
 | LLM jailbreak / prompt injection | (runbook) | garak (vendored), Strix 1.7.1 (scanbox, verified running) | tool-verified; no target run yet |
-| Agent toolchain (MCP servers, tool perms) | (runbook) | agentshield, mcp-shodan (vendored) | installed |
+| Agent toolchain (MCP client configuration) | [mcp-config-review](skills/mcp-config-review/SKILL.md) | Offline checker for HTTP URLs and wildcard tool approvals in operator-supplied redacted exports; no server connections. Separate vendor tools: agentshield, mcp-shodan (not invoked). | Offline only; runtime permissions not assessed |
 | Agent playbooks / skill files | skill-audit | SkillSpector, semgrep | built (used on ARTEX's own skills) |
 | Cloud (AWS/GCP/Azure) | **cloud-recon** (new) | aws cli v2 2.42.4, gcloud 594.0.1, trivy config, prowler 5.52.0, scout-suite 5.14.0, checkov 3.4.11, pacu 1.7.0 (built 2026-11-27) | built 2026-11-27 |
 | CI/CD + git + pipeline secrets | **cicd-git-secrets** (new) | gitleaks 8.30.1, trufflehog 3.100.1, trivy, semgrep, gh | built 2026-11-26 |
@@ -33,7 +33,7 @@ baked, playbook shipped, parse-tested) or **installed** (tool present, no playbo
 | Firmware / IoT | **firmware-iot** (new) | binwalk 2.3.4 (pinned git ref; v3 is Rust-only with no buildable dist, PyPI stuck at 2.1.0), strings/file/readelf/objcopy/xxd, hashcat (offline cracking of baked hashes) | built 2026-11-26 |
 | AD / Windows (surface level) | **ad-surface** (runbook) | Impacket 0.13.1 (psexec, secretsdump, GetNPUsers, 60+ CLIs), bloodhound-python 1.9.0, smbmap 1.10.8 (built 2026-11-27; responder = documented known gap, not baked) | built 2026-11-27 (deep AD intentionally out of scope per Dario) |
 | Identity — Entra ID / OAuth / ADCS (recon) | **identity-entra-oauth** (new) | roadrecon 2.0.0 (azgather/iggather/pimgather), certipy-ad 5.1.0 (`find` only) in /opt/p1venv (built 2026-11-28; roadtx/kerbrute/NetExec/AzureHound/ADConnectDump/Rubeus cut — see notes) | built 2026-11-28 (matrix + venv-verified on image python 3.12; no live tenant run yet) |
-| Phishing — controlled drills / delivery surface | **phishing-gophish** (new) | Gophish 0.12.1 (SHA-pinned) behind the fail-closed `phishctl` wrapper: loopback drill mode by default, external sends only via owner approval file bound by recipient/sender/content SHA-256 (built 2026-11-28) | built 2026-11-28 (13/13 gate matrix + live local-sink drill verified in-container; external-send path not exercised by design) |
+| Phishing — controlled local drills | **phishing-gophish** | Gophish 0.12.1 behind `phishctl` | Local-sink drill only. External delivery is outside accepted scope, including with an approval file. |
 | Recon orchestration | bbot-recon, scopesentry | bbot 3.0.2, amass, httpx, subfinder | built |
 | Source code / third-party | codeaudit, third-party-code-review, patch-diff | semgrep, trivy, skill-audit | built |
 
@@ -47,13 +47,9 @@ baked, playbook shipped, parse-tested) or **installed** (tool present, no playbo
   **reconnaissance** (roadrecon azgather/iggather/pimgather, certipy find). BloodHound-style
   path engineering, Kerberos-deep work, DCSync, token/certificate **abuse** (roadtx, certipy
   forge/relay/req) are not offered — the identity lane enumerates and reports, it does not escalate.
-- **Social engineering / physical (beyond controlled phishing drills)** — legal and ethical
-  boundary. The new **phishing-gophish** lane (built 2026-11-28) is **not** that boundary: it is a
-  controlled, owner-approved **phishing drill / delivery-surface assessment** where the send
-  boundary is mechanically fail-closed (loopback drill mode by default; any external send requires
-  an owner approval file bound by SHA-256 hashes of the exact recipients, sender, and content,
-  invalidated on any change, written by the owner not the agent). Vishing, physical intrusion,
-  pretexting, and all other social-engineering simulations remain out of scope.
+- **External phishing delivery, social engineering and physical intrusion** — out of scope.
+  The accepted phishing drill uses a local sink. An approval file does not bring external
+  delivery into scope; see the restriction in the lane itself.
 - **Nation-state / patient-intrusion simulation** — we test the agent-class attack (fast, tool-driven,
   chain-based). That is what is actually hitting companies; a months-long stealth APT rehearsal is a
   different product and a different budget.
