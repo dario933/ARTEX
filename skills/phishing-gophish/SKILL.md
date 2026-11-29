@@ -99,6 +99,14 @@ phishctl campaign-create /path/to/campaign.json   # {"template":{…},"page":{�
 
 ### 3. External send (owner approval required — the gate is not negotiable)
 
+**Scope status (r9, Yoshi): external delivery remains OUTSIDE the accepted
+scope until the named follow-up D lands** (immutable state snapshot re-check +
+trusted owner-designated sending path — tracked in THIRD_PARTY_NOTES.md). Until
+then this section describes the gate mechanics, not an authorized capability:
+the drill's approved scope is supervised P1 recon + synthetic P2 drills only,
+and the only send path exercised is the loopback drill path. Do not prepare or
+execute an external send on this lane.
+
 ```
 # 1) Agent produces the FULL live hash set for the exact recipients (all
 #    groups) + sender + content + attachments + page + campaign url:
