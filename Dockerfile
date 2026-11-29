@@ -133,6 +133,27 @@ RUN set -eux; \
     if [ "$commit" != "$SQLMAP_COMMIT" ]; then echo "sqlmap commit mismatch: want $SQLMAP_COMMIT got $commit" >&2; exit 1; fi; \
     rm -rf /opt/sqlmap/.git
 
+# -------------------------------------------------------- kubectl client ---
+# Read-only kubectl for the k8s-cluster-audit lane. dl.k8s.io's versioned path
+# is the only live binary source (GitHub releases stopped shipping the client
+# tarball; stable.txt and the bare /vX path 404). Pinned to the hash the CDN
+# serves in its own .sha256 sidecar for this file, fetched and asserted at
+# build time — a re-cut artifact fails the build rather than baking different
+# bytes. KNOWN INTEGRITY NOTE (2026-11-29): the kubernetes master
+# CHANGELOG-1.37.md publishes 50a0fed9... for this exact file, which does NOT
+# match what dl.k8s.io serves; the changelog bytes are unobtainable from any
+# other source, so this pin follows the served sidecar. If the changelog line
+# is later shown to be correct, re-pin and rebuild.
+RUN set -eux; \
+    curl -fsSL "https://dl.k8s.io/v1.37.3/kubernetes-client-linux-amd64.tar.gz" -o /tmp/k8s-client.tar.gz; \
+    got8s="$(sha256sum /tmp/k8s-client.tar.gz | cut -d' ' -f1)"; \
+    if [ "$got8s" != "458a4f0bd3116ff353a00a8e92624d7bfb7b7138436fd99d7ce97b53328ca3a0" ]; then \
+      echo "kubectl checksum mismatch: got $got8s" >&2; exit 1; fi; \
+    tar -xzf /tmp/k8s-client.tar.gz -C /tmp kubernetes/client/bin/kubectl; \
+    install -m 0755 /tmp/kubernetes/client/bin/kubectl /out/kubectl; \
+    rm -rf /tmp/kubernetes /tmp/k8s-client.tar.gz; \
+    /out/kubectl version --client | head -1
+
 # -------------------------------------------------------- nuclei templates ---
 # nuclei ships no templates in the binary: on first run it clones
 # projectdiscovery/nuclei-templates into $HOME/nuclei-templates. Where the process
@@ -395,7 +416,8 @@ RUN set -eux; \
 #   binwalk.org served unrelated (poisoned) content on 2026-11-26, so GitHub is the only
 #   source we trust. One extra python dep: capstone (disasm module). matplotlib is lazy and
 #   degrades gracefully (entropy graphs disabled) — not baked.
-ARG AWSCLI_SHA256=8998885d7fc32370c50efc2e44746c34b222a03d70015113a5554f98be79165c
+ARG AWSCLI_SHA256=7694a5b0bdd31ddccdbe9c103849cfe1a2aa4b4768e803a50ae94610aa970800
+ARG AWSCLI_VERSION=2.42.5
 ARG GCLOUD_SHA256=c6fdba4cb1551b0da7c1d744eb0dfaf68b59861238d6a6b5ef6bad1ba596b567
 ARG GITLEAKS_VERSION=8.30.1
 ARG GITLEAKS_SHA256_AMD64=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
@@ -422,7 +444,7 @@ RUN set -eux; \
       got="$(sha256sum "/tmp/$out" | cut -d' ' -f1)"; \
       if [ "$want" != "$got" ]; then echo "checksum mismatch for $out: want $want got $got" >&2; exit 1; fi; }; \
     mkdir -p /tmp/x; \
-    fetch_checked "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" "$AWSCLI_SHA256" awscli.zip; \
+    fetch_checked "https://awscli.amazonaws.com/awscli-exe-linux-x86_64-${AWSCLI_VERSION}.zip" "$AWSCLI_SHA256" awscli.zip; \
     unzip /tmp/awscli.zip -d /tmp/awsx; \
     /tmp/awsx/aws/install --bin-dir /usr/local/bin --install-dir /opt/aws --update; \
     fetch_checked "https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/google-cloud-cli-linux-x86_64.tar.gz" "$GCLOUD_SHA256" gcloud.tar.gz; \

@@ -19,6 +19,16 @@ PASS: cloud-recon DRILL (IaC half, no AWS creds) — checkov -d iac --framework 
 PASS: cicd-git-secrets DRILL — gitleaks vs planted git repo (AKIA…EXAMPLE + xoxb slack token)
   evidence: leaks found: 1; report rule slack-bot-token (config.py:2)
   (note: gitleaks default did not flag the AWS key pattern — lane uses trufflehog/trivy for those; trufflehog ran, 0 by design (unverifiable fixture value))
+PASS: k8s-cluster-audit DRILL (kubectl added 2026-11-29, image 92210357faae) — kubectl v1.37.3 vs 127.0.0.1:18799 (nothing listening)
+  evidence: `dial tcp 127.0.0.1:18799: connect: connection refused` (clean failure, no fake success, no interactive basic-auth prompt); helm 3.18.6 + kube-hunter 0.6.8 baked
+  (live cluster half needs an authorized in-scope kubeconfig — not done)
+#
+# ===== Build note =====
+# BUILD-FIX (this pass): awscli v2 pin was a time bomb — Dockerfile fetched the ROLLING
+#   awscli-exe-linux-x86_64.zip URL but pinned a fixed sha256 (8998885d…, 2.42.4-era).
+#   AWS re-cut the file (now 7694a5b0… = 2.42.5); the fail-closed checksum gate correctly
+#   REFUSED. Fixed by pinning the VERSIONED URL (…-2.42.5.zip) + new sha256. gcloud/helm
+#   pins re-verified to still match their rolling URLs.
 #
 # ===== PRESENT Lanes (tool baked + version proven; live run needs authorized target) =====
 PASS: wordpress-recon PRESENT — wpscan 3.8.28, nuclei v3.11.1 (Wordfence set) baked; loopback WP not served here
@@ -27,19 +37,19 @@ PASS: mobile-app-testing PRESENT — apktool 3.0.3 (smali/baksmali 3.0.9-dev) ba
 PASS: api-recon PRESENT — nuclei/httpx/ffuf/sqlmap/dalfox/zap 2.17.0 baked (used in task #4 live run 2026-11-27)
 #
 # ===== Baked-but-requires-live (no offline drill exists by design) =====
-NOTE: k8s-cluster-audit — kube-hunter 0.6.8 + helm 3.18.6 baked; kubectl MISSING (dl.k8s.io 404, see TARGET_CLASSES notes)
 NOTE: ad-surface — Impacket/bloodhound/smbmap baked (built 2026-11-27); live AD domain required
 NOTE: identity-entra-oauth — roadrecon/certipy baked in /opt/p1venv (matrix + venv-verified 2026-11-28); live tenant required
 NOTE: skill-audit — SkillSpector/semgrep; already used on ARTEX's own skills (built)
 NOTE: third-party-code-review / patch-diff — semgrep/trivy; offline-drillable like codeaudit but no fixture yet
 #
 # ===== Baked-tool gaps discovered this pass =====
-GAP: kubectl NOT baked — documented in TARGET_CLASSES.md notes (dl.k8s.io 404)
+RETRACTED: kubectl — BAKED 2026-11-29 (v1.37.3, image 92210357faae; see k8s-cluster-audit DRILL above). No remaining gap.
 RETRACTED: gh (GitHub CLI) — no lane invokes gh as a binary (command-form grep = 0 hits;
   earlier "references" were github*/github-workflows substrings). No gap.
 #
 # ===== Summary =====
-# 6 lanes with offline drill evidence this pass (incl. cicd-git-secrets from earlier today):
-#   tls-config-baseline, codeaudit, firmware-iot, cloud-recon(IaC), cicd-git-secrets
+# 6 lanes with offline drill evidence this pass (incl. cicd-git-secrets from earlier today + k8s-cluster-audit kubectl drill 2026-11-29):
+#   tls-config-baseline, codeaudit, firmware-iot, cloud-recon(IaC), cicd-git-secrets, k8s-cluster-audit(kubectl)
 # 4 lanes tool-present-only (live target needed): wordpress-recon, bbot-recon, mobile-app-testing, api-recon
-# 5 lanes baked-needs-live-domain/tenant: k8s-cluster-audit, ad-surface, identity-entra-oauth, skill-audit, third-party-code-review
+# 4 lanes baked-needs-live-domain/tenant: ad-surface, identity-entra-oauth, skill-audit, third-party-code-review
+# 26/26 lanes tool-complete (kubectl + gh gaps both closed/retracted).

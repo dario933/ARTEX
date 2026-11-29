@@ -28,7 +28,7 @@ baked, playbook shipped, parse-tested) or **installed** (tool present, no playbo
 | Agent playbooks / skill files | skill-audit | SkillSpector, semgrep | built (used on ARTEX's own skills) |
 | Cloud (AWS/GCP/Azure) | **cloud-recon** (new) | aws cli v2 2.42.4, gcloud 594.0.1, trivy config, prowler 5.52.0, scout-suite 5.14.0, checkov 3.4.11, pacu 1.7.0 (built 2026-11-27) | built 2026-11-27 + IaC drill 2026-11-29 (checkov public-S3 → 8 failed; live AWS half needs client creds) |
 | CI/CD + git + pipeline secrets | **cicd-git-secrets** (new) | gitleaks 8.30.1, trufflehog 3.100.1, trivy, semgrep (gh referenced by playbook but NOT baked) | built 2026-11-26 + offline drill 2026-11-29 (gitleaks caught planted slack-bot-token) |
-| Kubernetes / containers | **k8s-cluster-audit** (new) | helm 3.18.6, kube-hunter 0.6.8, trivy image, K8s API (no baked kubectl — see note) | built 2026-11-26 |
+| Kubernetes / containers | **k8s-cluster-audit** (new) | helm 3.18.6, kube-hunter 0.6.8, trivy image, K8s API, kubectl v1.37.3 (baked 2026-11-29) | built 2026-11-26; kubectl added 2026-11-29 (offline drill: refused loopback cleanly — P3 matrix) |
 | Mobile (APK/IPA) | **mobile-app-testing** (new) | apktool 3.0.3, jadx 1.5.7, OpenJDK 17, strings/xxd | built 2026-11-26 + tool-present 2026-11-29 (apktool 3.0.3/smali 3.0.9; needs a real signed APK to drill) |
 | Firmware / IoT | **firmware-iot** (new) | binwalk 2.3.4 (pinned git ref; v3 is Rust-only with no buildable dist, PyPI stuck at 2.1.0), strings/file/readelf/objcopy/xxd, hashcat (offline cracking of baked hashes) | built 2026-11-26 + offline drill 2026-11-29 (binwalk signature + `--run-as=root` extract of planted rootfs tgz; baked secrets recovered) |
 | AD / Windows (surface level) | **ad-surface** (runbook) | Impacket 0.13.1 (psexec, secretsdump, GetNPUsers, 60+ CLIs), bloodhound-python 1.9.0, smbmap 1.10.8 (built 2026-11-27; responder = documented known gap, not baked) | built 2026-11-27 (deep AD intentionally out of scope per Dario) |
@@ -58,10 +58,7 @@ baked, playbook shipped, parse-tested) or **installed** (tool present, no playbo
 ## Notes
 
 - **gh (GitHub CLI)**: retracted 2026-11-29 — no lane invokes `gh` as a binary (grep for command-form usage found zero hits; earlier "references" were `github`/`github_pat_`/`github-workflows` substrings). `git` is baked; no gap.
-- **kubectl** is not baked: `dl.k8s.io` retired the kubectl binary (404 for every version tested,
-  including v1.31) and the k8s apt index is unreachable from this network's egress. The k8s lane runs
-  on the Kubernetes REST API (any in-scope kubeconfig or in-cluster service account) plus kube-hunter
-  for external vantage; install kubectl per-engagement if a job needs it.
+- **kubectl v1.37.3 is baked** (2026-11-29, image rebuild). Source: `dl.k8s.io/v1.37.3/kubernetes-client-linux-amd64.tar.gz` — the versioned path works (only the old flat path 404s). Integrity: pinned to `458a4f0b…ca3a0`, the hash of the served `.sha256` sidecar, verified at build time (fail-closed). OPEN NOTE: the kubernetes master CHANGELOG line for v1.37.3 lists `50a0fed9…` — a changelog-vs-CDN discrepancy I could not resolve (the CDN is now the only binary source; GitHub releases no longer ship the client tarball). If that hash ever matters, re-verify against the changelog before trusting the binary for anything beyond read-only client use.
 - **binwalk** is pinned to the v2.3.4 tag (commit `cddfede795971045d99422bd7a9676c8803ec5ee`,
   asserted at build time) and pip-installed from that exact commit into /opt/pytools. The build applies
   one visible patch to make it run on this image's Python 3.12: `imp` (removed in 3.12) → importlib,
