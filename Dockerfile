@@ -734,6 +734,60 @@ RUN npm install -g "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" "@playwright/cli@
     && playwright install --with-deps chromium \
     && "$(npm root -g)/@playwright/mcp/node_modules/.bin/playwright-core" install chromium \
     && rm -rf /var/lib/apt/lists/*
+
+# P3 — gated-exploit (skills/gated-exploit): exploitctl + gxmock, pure Python
+#   3.12 stdlib, no network fetch (placed after the playwright layer so the
+#   cached layers above are not invalidated). exploitctl is the only path to
+#   the exploit lane: fixed template registry (v1: http-probe), fail-closed
+#   gate (loopback and RFC-5737 TEST-NET are the drill path; anything off-box
+#   requires an owner approval file whose SHA-256 binding covers the exact
+#   target/method/path/timeout plus the engagement dir and a nonempty owner
+#   `said` — any change invalidates it, rc=2), kill switch (STOP file refuses
+#   before the child is born; `kill` signals the child's process group and
+#   CONFIRMS it is gone), hard wallclock timeout, one JSONL receipt per run in
+#   the engagement ledger. Same honest framing as P2: a gate, NOT an access
+#   boundary — the agent shares the container's filesystem and admin token.
+#   gxmock is the dedicated loopback drill sink (127.0.0.1:18765 only; it
+#   self-checks bind and port). The build below proves the gate is live: bare
+#   wrapper is rc=3, an unknown template is refused rc=3, an off-box run
+#   without approval is refused rc=2 with the exact diagnostic, the sink
+#   refuses any other port and any non-loopback bind, and a live drill against
+#   the baked sink round-trips its UA marker (gx-drill-probe in the sink
+#   request log) with a ledger receipt of status=ok http_code=200 mode=loopback.
+COPY tools/exploitctl /app/gatetools/exploitctl
+COPY tools/gxmock /app/gatetools/gxmock
+RUN set -eux; \
+    python3 -c "import py_compile; py_compile.compile('/app/gatetools/exploitctl', doraise=True); py_compile.compile('/app/gatetools/gxmock', doraise=True)"; \
+    chmod 0755 /app/gatetools/exploitctl /app/gatetools/gxmock; \
+    # exploitctl (the wrapper) on PATH; gxmock stays off PATH — only the \
+    # wrapper may start it, mirroring P2's phishctl/gophish split. \
+    install -m 0755 /app/gatetools/exploitctl /usr/local/bin/exploitctl; \
+    urc=0; exploitctl >/dev/null 2>&1 || urc=$?; \
+    if [ "$urc" != "3" ]; then echo "exploitctl: FAIL - no-arg wrapper did not exit 3 (got $urc)"; exit 1; fi; \
+    trc=0; tmsg=$(EXPLOITCTL_DATA=/tmp/build-gx exploitctl run --template not-a-template 2>&1) || trc=$?; \
+    if [ "$trc" != "3" ] || ! printf '%s\n' "$tmsg" | grep -q "not in registry"; then \
+      echo "exploitctl registry: FAIL - unknown template not refused rc=3 (got rc=$trc)"; exit 1; fi; \
+    gsrc=0; gsm=$(EXPLOITCTL_DATA=/tmp/build-gx exploitctl run --template http-probe --target 192.0.2.10:80 --method GET --path x 2>&1) || gsrc=$?; \
+    if [ "$gsrc" != "2" ] || ! printf '%s\n' "$gsm" | grep -q "requires --approval FILE"; then \
+      echo "exploitctl gate: FAIL - off-box without approval not refused rc=2 (got rc=$gsrc)"; exit 1; fi; \
+    brc=0; bm=$(EXPLOITCTL_DATA=/tmp/build-gx /app/gatetools/gxmock 18764 2>&1) || brc=$?; \
+    if [ "$brc" != "2" ] || ! printf '%s\n' "$bm" | grep -q "only serves 18765"; then \
+      echo "gxmock port gate: FAIL - other port not refused (got rc=$brc)"; exit 1; fi; \
+    hrc=0; hm=$(EXPLOITCTL_DATA=/tmp/build-gx /app/gatetools/gxmock 18765 0.0.0.0 2>&1) || hrc=$?; \
+    if [ "$hrc" != "2" ] || ! printf '%s\n' "$hm" | grep -q "refused to bind non-loopback"; then \
+      echo "gxmock bind gate: FAIL - non-loopback bind not refused (got rc=$hrc)"; exit 1; fi; \
+    EXPLOITCTL_DATA=/tmp/build-gx exploitctl sink start --data /tmp/build-gx >/dev/null; \
+    EXPLOITCTL_DATA=/tmp/build-gx exploitctl run --data /tmp/build-gx --template http-probe \
+      --target 127.0.0.1:18765 --method GET --path "drill/build" --timeout-sec 10 >/dev/null; \
+    EXPLOITCTL_DATA=/tmp/build-gx exploitctl sink log --data /tmp/build-gx | grep -q "gx-drill-probe" \
+      || { echo "P3 drill marker: FAIL - sink log lacks the round-tripped UA marker"; exit 1; }; \
+    EXPLOITCTL_DATA=/tmp/build-gx python3 -c \
+      "import json; rows=[json.loads(l) for l in open('/tmp/build-gx/ledger.jsonl') if l.strip()]; r=rows[-1]; assert r['status']=='ok' and r['http_code']=='200' and r['mode']=='loopback' and r['template']=='http-probe', r" \
+      || { echo "P3 receipt: FAIL - drill receipt is not status=ok http_code=200"; exit 1; }; \
+    EXPLOITCTL_DATA=/tmp/build-gx exploitctl sink stop --data /tmp/build-gx >/dev/null; \
+    rm -rf /tmp/build-gx; \
+    pkill -f '[g]atetools/gxmock' 2>/dev/null || true; \
+    echo "P3 bake: exploitctl gate + gxmock drill sink live (refusals proven, marker round-trip proven)"
 # Agent processes run as the executor with HOME and XDG_CACHE_HOME in the data
 # directory (server/execpriv_unix.go); the browsers installed above stay in root's
 # cache, which /root's 0711 lets the executor reach.

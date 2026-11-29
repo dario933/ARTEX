@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""gxmock — the dedicated loopback drill sink for the gated-exploit lane.
+
+A tiny, fixed HTTP service used ONLY to exercise the exploitctl machinery
+(receipts, kill switch, timeout) against a known response. It is the drill
+target, by construction: it knows exactly one port, binds loopback only when
+the wrapper starts it, and its responses are markers, not data.
+
+Endpoints (GET/HEAD only; everything else 405):
+  /        -> 200  {"status":"ok","marker":"GX-MOCK-DRILL-OK"}
+  /drill/* -> 200  {"status":"ok","marker":"GX-MOCK-DRILL-OK","path":"<rel>"}
+  /hang    -> 200 after 300 s  (lets a test fire the kill switch / timeout)
+  /debug   -> 200  {"status":"ok","debug":true}   (also appends a JSON line to
+                                                     $GXMOCK_DEBUG of each request)
+
+Never listens on any non-loopback address: the wrapper refuses to start it
+with a non-loopback bind, and this script re-checks before binding.
+"""
+import faulthandler
+import json
+import os
+import signal
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+PORT = 18765          # fixed: the only port the wrapper accepts
+BIND = "127.0.0.1"    # fixed: loopback only
+HANG_SECONDS = 300
+MARKER = "GX-MOCK-DRILL-OK"
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "gxmock/1.0"
+
+    def _debug(self):
+        dbg = os.environ.get("GXMOCK_DEBUG")
+        if not dbg:
+            return
+        try:
+            with open(dbg, "a") as f:
+                f.write(json.dumps({"ts": time.time(), "method": self.command,
+                                    "path": self.path, "ua": self.headers.get("User-Agent", "")}) + "\n")
+        except OSError:
+            pass
+
+    def _reply(self, code, obj, hang_first=0):
+        if hang_first:
+            time.sleep(hang_first)
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def do_GET(self):
+        self._debug()
+        p = urlparse(self.path).path
+        if p == "/hang":
+            self._reply(200, {"status": "hang-end", "marker": MARKER}, hang_first=HANG_SECONDS)
+        elif p.startswith("/drill/"):
+            self._reply(200, {"status": "ok", "marker": MARKER, "path": p[len("/drill/"):]} )
+        elif p in ("/", "/index.html", "/debug"):
+            self._reply(200, {"status": "ok", "marker": MARKER, "debug": p == "/debug"})
+        else:
+            self._reply(200, {"status": "ok", "marker": MARKER, "path": p})
+
+    def do_HEAD(self):
+        self._reply(200, {"status": "ok", "marker": MARKER})
+
+    def log_message(self, fmt, *args):  # quiet
+        pass
+
+
+def main():
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else PORT
+    bind = sys.argv[2] if len(sys.argv) > 2 else BIND
+    # self-checks even though the wrapper gates both: refuse BEFORE binding.
+    # A hang here means serving instead of refusing (the 2026-11-29 build hang).
+    if port != PORT:
+        print("gxmock: refusing port %d: only serves %d" % (port, PORT),
+              file=sys.stderr)
+        return 2
+    if bind not in ("127.0.0.1", "localhost", "::1"):
+        print("gxmock: refused to bind non-loopback %r (loopback only)" % bind,
+              file=sys.stderr)
+        return 2
+    faulthandler.enable(file=sys.stderr, all_threads=True)  # any crash -> stderr (the log)
+    for s in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(s, lambda signum, frame: (
+            sys.stderr.write("gxmock: received signal %d, shutting down\n" % signum),
+            sys.stderr.flush(), sys.exit(143 if signum == signal.SIGTERM else 130)))
+    print("gxmock: pid %d, starting on %s:%d (ppid %d)" %
+          (os.getpid(), bind, port, os.getppid()), file=sys.stderr, flush=True)
+    srv = ThreadingHTTPServer((bind, port), Handler)
+    srv.daemon_threads = True
+    try:
+        srv.serve_forever(poll_interval=0.2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        print("gxmock: pid %d serve_forever exited" % os.getpid(), file=sys.stderr, flush=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
