@@ -15,18 +15,20 @@ PASS: 14 drill mail actually delivered to local sink (Subject: s1, RCPT r1@arTEX
 PASS: 15 campaign-create non-loopback WITHOUT approval: REFUSED (rc=2)
 PASS: 16 ALL-GROUPS binding: approval covering only g1 vs campaign g1+g2: REFUSED (rc=2)
 PASS: 17 approval-hash multi-group: prints hash set (rc=0)
-PASS: 18 campaign-create non-loopback WITH all-groups approval: allowed (rc=0)
+PASS: 18 campaign-create non-loopback WITH full approval-hash round-trip: allowed (rc=0)
 PASS: 19 campaign-create with stale/wrong approval hashes: REFUSED (rc=2)
 PASS: 20 SCHEDULED launch_date (future): REFUSED (worker would launch later) (rc=2)
+PASS: 21 ENGAGEMENT binding: approval for another engagement dir: REFUSED (rc=2)
+PASS: 22 SAID binding: empty owner said: REFUSED (rc=2)
+PASS: 23 PAGE HTML binding: page content hash mismatch: REFUSED (rc=2)
+PASS: 24 ATTACHMENTS binding: template attachments hash mismatch: REFUSED (rc=2)
+PASS: 25 CAMPAIGN URL binding: campaign url not in approval: REFUSED (rc=2)
 === SINK CAPTURE (proof drill delivered locally, no external egress) ===
 FROM MAIL FROM:<d@arTEXT.local>
 RCPT RCPT TO:<r1@arTEXT.local>
 Mime-Version: 1.0
-Date: Sun, 29 Nov 2026 02:09:00 +0000
-X-Mailer: gophish
-Message-Id: <1795918140730348429.146.1478056979742650200@dario-System-Product-Name>
-Subject: s1
+Date: Sun, 29 Nov 2026 02:56:21 +0000
 To: "A B" <r1@arTEXT.local>
-
-MATRIX TALLY: PASS=*** FAIL=0
-ALL-GATES-PASS
+From: d@arTEXT.local
+X-Mailer: gophish
+Message-Id: <1795920981158130413.106.5413406464588537590@dario-System-Product-Name>

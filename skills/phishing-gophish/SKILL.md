@@ -1,6 +1,6 @@
 ---
 name: phishing-gophish
-description: "Invoke this skill for controlled phishing drills and delivery-surface assessment via Gophish 0.12.1 behind the phishctl wrapper: campaign/template/page/group management, loopback drill-mode delivery to a local sink, and owner-approved external sends bound by SHA-256 hashes of the exact recipients, sender, and content. The phishctl gate refuses non-loopback SMTP without an owner approval file and invalidates any approval on change — it is a gate, NOT an access boundary. Built 2026-11-28; design ACCEPTED by Yoshi."
+description: "Invoke this skill for controlled phishing drills and delivery-surface assessment via Gophish 0.12.1 behind the phishctl wrapper: campaign/template/page/group management, loopback drill-mode delivery to a local sink, and owner-approved external sends bound by SHA-256 hashes of the exact recipients, sender, content, attachments, page, and campaign url (plus engagement + the owner's `said` words). The phishctl gate refuses non-loopback SMTP without an owner approval file and invalidates any approval on change — it is a gate, NOT an access boundary. Built 2026-11-28; design ACCEPTED by Yoshi (narrower scope); r9 A/B/C closed 2026-11-28, external-delivery snapshot/trusted-sending-boundary tracked as named follow-up."
 ---
 
 # Phishing — Controlled Drills & Delivery-Surface Assessment
@@ -24,22 +24,31 @@ and this skill does not override it.
   smtp profiles, templates, pages, groups, campaigns — goes through
   `phishctl start / smtp-add / api / campaign-create / status / stop`. The raw
   `/opt/gophish/gophish` binary stays out of PATH on purpose.
-- **Loopback is the default and the only free path.** A campaign whose SMTP
-  profile is `127.0.0.1` (drill mode) needs no approval — it cannot leave the
-  machine. This is the standard internal drill: targets are internal addresses,
-  the sink is local.
+- **Loopback is the default and the only approval-free path.** A campaign
+  whose SMTP profile is `127.0.0.1` (drill mode) needs no owner approval and
+  delivers to a local sink. "Loopback" here is **configuration, not a hard
+  boundary**: the drill creates only a `127.0.0.1` profile, so the *normal*
+  drill path does not relay off-box, but nothing in the binary stops a
+  mis-scope from adding a non-loopback profile or acting outside `phishctl` —
+  what bounds that is the engagement scope and owner approval, not the tool
+  (see the gate note above).
 - **External delivery requires an owner approval file**, naming the exact
-  `smtp_host`, with SHA-256 hashes of the **exact** recipient set, sender address,
-  and template content. The wrapper recomputes those hashes from **live server
-  state** at campaign-creation time, so any change to recipients, sender, or
-  content after the approval was written **invalidates it** — the wrapper
-  refuses with a hash-mismatch diagnostic. There is no "the approval is
-  close enough" path. (This is a check on the `phishctl` path; it does not
-  prevent the agent from acting outside `phishctl` — see the gate note above.)
+  `smtp_host`, with SHA-256 hashes of the **exact** live-state binding: the full
+  recipient set (ALL groups, per-group sorted emails), sender address, template
+  content, template attachments, landing page html, page `redirect_url`, page
+  capture flags, and the campaign url — plus the running engagement dir and the
+  owner's exact `said` words. The wrapper recomputes every field from **live
+  server state** at campaign-creation time, so any change after the approval was
+  written — recipients, sender, content, attachments, page, url, engagement, or
+  an empty `said` — **invalidates it**: the wrapper refuses with the exact
+  hash-mismatch diagnostic. There is no "the approval is close enough" path.
+  (This is a check on the `phishctl` path; it does not prevent the agent from
+  acting outside `phishctl` — see the gate note above.)
 - **The approval file is written by the OWNER, never by the agent.** The agent
-  produces the hash triple (`phishctl approval-hash`) for the owner to copy into
-  the approval file; the owner writes the file and records their exact authorizing
-  words in its `said` field. The agent never creates or edits an approval file.
+  produces the live hash set (`phishctl approval-hash … --url <campaign-url>`)
+  for the owner to copy into the approval file; the owner writes the file and
+  records their exact authorizing words in its `said` field (an empty `said` is
+  refused by the gate). The agent never creates or edits an approval file.
 - **No credential capture without explicit owner scope.** `capture_credentials` /
   `capture_passwords` on a page are off by default; enabling them is an explicit
   owner decision recorded in the engagement.
@@ -84,23 +93,29 @@ phishctl campaign-create /path/to/campaign.json   # {"template":{…},"page":{�
 ```
 
 - The campaign gate sees a loopback smtp profile → **drill mode, no approval
-  required**. Delivery lands at the local sink; nothing leaves the machine.
+  required**. Delivery lands at the local sink on `127.0.0.1` — the normal
+  drill path does not relay off-box (configuration, not a hard boundary).
 - `phishctl status` shows the campaign; the sink capture is the delivery proof.
 
 ### 3. External send (owner approval required — the gate is not negotiable)
 
 ```
-# 1) Agent produces the hash triple for the exact recipients + sender + content:
-phishctl approval-hash --group <g> --template <t> --from <sender> --smtp <host:port>
-# 2) OWNER writes the approval file (agent never does this) with those exact hashes
-#    + smtp_host + engagement id + the owner's exact words in "said".
+# 1) Agent produces the FULL live hash set for the exact recipients (all
+#    groups) + sender + content + attachments + page + campaign url:
+phishctl approval-hash --group <g> [--group <g2> …] --template <t> --from <sender> \
+  --smtp <host:port> --page <p> --engagement <engagement-dir> --url <campaign-url>
+# 2) OWNER writes the approval file (agent never does this) with that exact
+#    field set + smtp_host + engagement id + the owner's exact words in "said".
+#    An empty "said" is refused by the gate.
 # 3) Agent creates the campaign with the approval:
 phishctl campaign-create /path/to/campaign.json --approval /path/to/approval.json
 ```
 
-- If any recipient, sender, or content changed after the approval was written,
-  the wrapper recomputes the hashes from live server state and **refuses**
-  (hash mismatch). Re-approval is the only path forward.
+- If ANY bound field changed after the approval was written — recipients,
+  sender, template content, template attachments, page html, page
+  redirect_url, capture flags, campaign url, engagement dir, or an empty
+  `said` — the wrapper recomputes from live server state and **refuses**
+  (hash mismatch / field mismatch). Re-approval is the only path forward.
 - A non-loopback `smtp-add` without a matching approval is refused rc=2 at
   profile-creation time, before any campaign exists.
 
@@ -120,7 +135,9 @@ the **gate outcome for each send** (loopback drill-mode / approval-allowed with
 engagement id / refused with the exact diagnostic), the sink or delivery capture
 for drill campaigns (MAIL FROM / RCPT / Subject), the campaign summary
 (sent/bounced/clicked) for any live campaign, and — for external sends — the
-the approval file's engagement id and `said` field quoted verbatim. A refused gate is
+approval file's engagement id and `said` field quoted verbatim, plus the full
+bound field set (recipients/sender/content/attachments/page/url hashes) as
+produced by `phishctl approval-hash`. A refused gate is
 reported as a refusal with its rc and diagnostic, never as a workaround. The
 absence of an approval file for a non-loopback send is the baseline the gate
 checks on the normal `phishctl` path; the report states no non-loopback send was

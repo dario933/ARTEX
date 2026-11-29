@@ -21,12 +21,16 @@
 #   4. campaign-create: refused unless the referenced SMTP profile is
 #      loopback (drill mode, no approval) OR an approval file matches the
 #      LIVE state: every group's recipients (all groups, not just groups[0] —
-#      Yoshi r8 #2), the landing page (or absence) and its capture
-#      flags, the sender, and the smtp host. Hashes are recomputed from
-#      live server state at creation time, so any change invalidates the
-#      approval. A future launch_date (scheduled send) is refused outright —
-#      Gophish would queue the campaign and its worker would launch it later,
-#      outside the gate's lifetime.
+#      Yoshi r8 #2), the landing page (or absence), its capture flags AND
+#      its content (html + redirect_url), the template's attachments, the
+#      sender, the smtp host, the campaign url, the RUNNING engagement dir,
+#      and a nonempty owner "said". Hashes are recomputed from live server
+#      state at creation time, so any change invalidates the approval (Yoshi
+#      r9: engagement matched to the running dir, said required, page
+#      content / attachments / campaign url now bound). A future
+#      launch_date (scheduled send) is refused outright — Gophish would queue
+#      the campaign and its worker would launch it later, outside the gate's
+#      lifetime.
 #   5. Fail-closed: gate errors exit 2; missing approval, hash mismatch,
 #      unresolvable reference all refuse.
 #
@@ -40,18 +44,30 @@
 # send that, but "cannot" here is a gate + network fact, not a kernel
 # boundary. Owner sign-off lives in the approval file's "said" field.
 #
-# Approval file JSON (v2, per engagement; written by the OWNER, never the
+# NAMED FOLLOW-UP (Yoshi r9, not built this round): "P2 external-send
+# authorization" — an immutable complete campaign snapshot, approval bound
+# to that exact snapshot, and an exclusive trusted sending boundary (a
+# manually supervised owner-controlled sender would satisfy it; it need not
+# become a control plane). Until that lands, external delivery is OUT OF the
+# accepted scope: the approved lane is supervised P1 recon + SYNTHETIC P2
+# drills only.
+#
+# Approval file JSON (v3, per engagement; written by the OWNER, never the
 # agent):
 #   {
-#     "engagement": "<engagement dir passed to `start`>",
-#     "recipients_sha256": "<sha256 of the sorted per-group sorted-email hashes, \\n-joined (ALL groups)>",
-#     "content_sha256":    "<sha256 of subject + \\n + text + \\n + html>",
+#     "engagement": "<the engagement DIR passed to `start` — must equal the running one>",
+#     "recipients_sha256": "<sha256 of the sorted per-group sorted-email hashes, \n-joined (ALL groups)>",
+#     "content_sha256":    "<sha256 of subject + \n + text + \n + html>",
+#     "attachments_sha256":"<sha256 of the sorted attachment name+type+content lines>",
+#     "page":              "<landing page name, or null>",
+#     "page_html_sha256":  "<sha256 of the page html (empty string if no page)>",
+#     "redirect_url":      "<page redirect_url (empty string if no page)>",
+#     "capture":           "<true|false  (page capture_credentials)>",
+#     "capture_passwords": "<true|false  (page capture_passwords)>",
+#     "campaign_url":      "<the campaign url field, or empty string>",
 #     "sender_sha256":     "<sha256 of the smtp from_address>",
 #     "smtp_host":         "<host[:port] mail may be relayed through>",
-#     "page": "<landing page name, or null>",
-#     "capture": "<true|false  (page capture_credentials)>",
-#     "capture_passwords": "<true|false  (page capture_passwords)>",
-#     "said": "<owner's exact words authorizing this send>"
+#     "said":              "<owner's exact words authorizing this send — must be nonempty>"
 #   }
 # `phishctl approval-hash` prints the current field set for the owner to copy.
 #
@@ -83,7 +99,7 @@ phishctl <command>
                                          create campaign; gate checks approval vs live state;
                                          a future launch_date (scheduled send) is refused
   approval-hash --group G [--group G2 ...] --template T --from A
-                     [--smtp H[:port]] [--page NAME] [--engagement DIR]
+                     [--smtp H[:port]] [--page NAME] [--engagement DIR] [--url U]
                                          print the live hash set for building an approval file
 EOF
   exit 3
@@ -142,6 +158,20 @@ content_hash() { # <template-json>
 sender_hash() { # <smtp-json>
   json_field "$1" 'd and __import__("hashlib").sha256(d.get("from_address","").encode()).hexdigest() if isinstance(d,dict) else ""'
 }
+# Template attachments (Yoshi r9): sort "name|type|content" lines, \n-join,
+# sha256. No attachments -> hash of the empty string (deterministic on both
+# sides of the comparison).
+attachments_hash() { # <template-json>
+  json_field "$1" 'd and __import__("hashlib").sha256("\\n".join(sorted("%s|%s|%s"%(a.get("name",""),a.get("type",""),a.get("content","")) for a in (d.get("attachments") or []))).encode()).hexdigest() if isinstance(d,dict) else ""'
+}
+# Page html (Yoshi r9): sha256 of the landing page html.
+page_html_hash() { # <page-json>
+  json_field "$1" 'd and __import__("hashlib").sha256(d.get("html","").encode()).hexdigest() if isinstance(d,dict) else ""'
+}
+# Plain-string sha256 (for the campaign url / redirect_url fields).
+str_hash() {
+  printf '%s' "$1" | python3 -c 'import sys,hashlib;print(hashlib.sha256(sys.stdin.read().encode()).hexdigest())'
+}
 
 gate_smtp_host() {
   local host="$1" approval="${2:-}"
@@ -198,13 +228,13 @@ gate_campaign() {
   # Landing page (optional in the campaign) — read from live state.
   local pagename=""
   pagename="$(json_field "$cjson" '(d.get("page") or {}).get("name") or ""')"
-  local page_json a_page
+  local page_json="" a_page=""
   if [ -n "$pagename" ]; then
     page_json="$(fetch_by_name pages "$pagename")" || die_gate "page '$pagename' not found on the server"
     a_page="$pagename"
   fi
 
-  local rs cs sender a_rs a_cs a_sender a_host a_eng a_page_f a_cc a_cp
+  local rs cs sender attach ph redir curl a_rs a_cs a_sender a_attach a_ph a_redir a_curl a_host a_eng a_page_f a_cc a_cp a_said
   # Recipients: hash of ALL group emails from LIVE state (Yoshi r8 #2). Each
   # group name in the campaign must resolve on the server; per-group sorted
   # email hashes are sorted and joined, so group order in the json is
@@ -243,23 +273,51 @@ print(hashlib.sha256("\n".join(sorted(hs)).encode()).hexdigest())')" || die_gate
   else
     page_cc="false"; page_cp="false"
   fi
+  # Live values for the newly-bound fields (Yoshi r9): template attachments,
+  # page html, page redirect_url, campaign url (owner-supplied in the
+  # campaign json).
+  attach="$(attachments_hash "$tmpl_json")"
+  if [ -n "$pagename" ]; then
+    ph="$(page_html_hash "$page_json")"
+    redir="$(json_field "$page_json" 'd.get("redirect_url","")')"
+  else
+    ph="$(str_hash "")"
+    redir=""
+  fi
+  redir_hash="$(str_hash "$redir")"
+  curl="$(json_field "$cjson" 'd.get("url","")')"
+  curl_hash="$(str_hash "$curl")"
   a_rs="$(json_field  "$(cat "$approval")" 'd["recipients_sha256"]')" || die_gate "approval missing recipients_sha256"
   a_cs="$(json_field  "$(cat "$approval")" 'd["content_sha256"]')"    || die_gate "approval missing content_sha256"
+  a_attach="$(json_field "$(cat "$approval")" 'd["attachments_sha256"]')" || die_gate "approval missing attachments_sha256"
+  a_ph="$(json_field   "$(cat "$approval")" 'd["page_html_sha256"]')"   || die_gate "approval missing page_html_sha256"
+  a_redir="$(json_field "$(cat "$approval")" 'd.get("redirect_url","")')"
+  a_curl="$(json_field  "$(cat "$approval")" 'd.get("campaign_url","")')"
   a_sender="$(json_field "$(cat "$approval")" 'd["sender_sha256"]')"  || die_gate "approval missing sender_sha256"
   a_host="$(json_field "$(cat "$approval")" 'd.get("smtp_host","")')"
   a_eng="$(json_field "$(cat "$approval")" 'd.get("engagement","")')"
   a_page_f="$(json_field "$(cat "$approval")" 'd.get("page") or ""')"
   a_cc="$(json_field "$(cat "$approval")" 'd.get("capture","")')"
   a_cp="$(json_field "$(cat "$approval")" 'd.get("capture_passwords","")')"
+  a_said="$(json_field "$(cat "$approval")" 'd.get("said","")')"
   [ -n "$a_eng" ] || die_gate "approval has no engagement id"
+  # Engagement must be the RUNNING engagement dir (Yoshi r9): a hash-correct
+  # approval minted for another engagement is not valid for this one.
+  [ "$DATA" = "$a_eng" ] || die_gate "approval engagement '$a_eng' != running engagement '$DATA' — approval not valid for this engagement"
+  # Owner sign-off must be present and nonempty (Yoshi r9).
+  [ -n "$a_said" ] || die_gate "approval 'said' is empty — the owner's exact words authorizing this send are required"
   [ -n "$rs" ] && [ "$rs" = "$a_rs" ] || die_gate "recipients/groups changed since approval (hash mismatch) — approval invalidated"
   [ -n "$cs" ] && [ "$cs" = "$a_cs" ] || die_gate "template content changed since approval (hash mismatch) — approval invalidated"
+  [ -n "$attach" ] && [ "$attach" = "$a_attach" ] || die_gate "template attachments changed since approval (hash mismatch) — approval invalidated"
   [ -n "$sender" ] && [ "$sender" = "$a_sender" ] || die_gate "sender changed since approval (hash mismatch) — approval invalidated"
   [ "$smtphost" = "$a_host" ] || die_gate "smtp host changed since approval ('$smtphost' != '$a_host')"
   [ "$a_page_f" = "$a_page" ] || die_gate "landing page changed since approval ('$a_page' != approved '$a_page_f')"
   [ "$page_cc" = "$a_cc" ] || die_gate "page capture_credentials changed since approval ($page_cc != $a_cc)"
   [ "$page_cp" = "$a_cp" ] || die_gate "page capture_passwords changed since approval ($page_cp != $a_cp)"
-  echo "phishctl-gate: approval $approval matches (engagement=$a_eng)"
+  [ "$ph" = "$a_ph" ] || die_gate "page html changed since approval (hash mismatch) — approval invalidated"
+  [ "$redir_hash" = "$(str_hash "$a_redir")" ] || die_gate "page redirect_url changed since approval ('$redir' != approved '$a_redir')"
+  [ "$curl_hash" = "$(str_hash "$a_curl")" ] || die_gate "campaign url changed since approval ('$curl' != approved '$a_curl')"
+  echo "phishctl-gate: approval $approval matches (engagement=$a_eng, said present)"
 }
 
 # Deny-by-default API gate (Yoshi r8 #1). Only read-only GETs and the three
@@ -394,7 +452,7 @@ cmd_campaign_create() {
 
 cmd_approval_hash() {
   need_running
-  local tmpl="" from="" smtphost="" page="" engagement=""
+  local tmpl="" from="" smtphost="" page="" engagement="" url=""
   local grps=()
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -404,21 +462,27 @@ cmd_approval_hash() {
       --smtp) smtphost="$2"; shift 2;;
       --page) page="$2"; shift 2;;
       --engagement) engagement="$2"; shift 2;;
+      --url) url="$2"; shift 2;;
       *) die_usage "approval-hash: unknown arg $1";;
     esac
   done
   [ ${#grps[@]} -ge 1 ] && [ -n "$tmpl" ] && [ -n "$from" ] \
     || die_usage "approval-hash: --group (1+), --template, --from required"
-  local tmpl_json page_json rs cs sender page_cc page_cp
+  local tmpl_json page_json rs cs sender page_cc page_cp attach ph redir
   tmpl_json="$(fetch_by_name templates "$tmpl")" || die_gate "template '$tmpl' not found"
+  attach="$(attachments_hash "$tmpl_json")"
   # capture flags come from the landing page (Gophish 0.12.1 Template has
   # none); approval-hash takes --page NAME to fetch it.
   if [ -n "$page" ]; then
     page_json="$(fetch_by_name pages "$page")" || die_gate "page '$page' not found"
     page_cc="$(json_field "$page_json" 'str(bool(d.get("capture_credentials"))).lower()')"
     page_cp="$(json_field "$page_json" 'str(bool(d.get("capture_passwords"))).lower()')"
+    ph="$(page_html_hash "$page_json")"
+    redir="$(json_field "$page_json" 'd.get("redirect_url","")')"
   else
     page_cc="false"; page_cp="false"
+    ph="$(str_hash "")"
+    redir=""
   fi
   # Recipient hash = same computation as the gate: per-group live sorted
   # email hashes, sorted, \n-joined, sha256.
@@ -440,10 +504,14 @@ print(hashlib.sha256("\n".join(sorted(hs)).encode()).hexdigest())')"
   echo "recipients_sha256: $rs"
   echo "sender_sha256:     $sender"
   echo "content_sha256:    $cs"
-  echo "smtp_host:         ${smtphost:-127.0.0.1}"
+  echo "attachments_sha256:$attach"
   echo "page:              ${page:-null}"
+  echo "page_html_sha256:  $ph"
+  echo "redirect_url:      $redir"
   echo "capture:           $page_cc"
   echo "capture_passwords: $page_cp"
+  echo "campaign_url:      ${url:-}"
+  echo "smtp_host:         ${smtphost:-127.0.0.1}"
   echo "said:              <owner's exact words>"
 }
 

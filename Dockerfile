@@ -633,8 +633,10 @@ RUN set -eux; \
 #   phishctl path a non-loopback SMTP profile is refused without an owner
 #   approval file naming the exact host, and campaign creation is refused
 #   unless the referenced profile is loopback (drill mode) or an approval file
-#   matches the EXACT all-groups recipients + sender + content hashes recomputed
-#   from live server state. It is a *gate*, not an access boundary: the agent
+#   matches the EXACT live-state binding: all-groups recipients + sender +
+#   template content + template attachments + page html + page redirect_url +
+#   page capture flags + campaign url + the running engagement dir + a nonempty
+#   owner `said` (r9). It is a *gate*, not an access boundary: the agent
 #   runs as the container's single root uid=0 and shares the filesystem + ARTEX
 #   admin token, so nothing here removes the ability to act outside phishctl —
 #   the loopback config is the normal drill path, not a hard egress wall. The

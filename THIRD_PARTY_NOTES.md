@@ -551,8 +551,10 @@ access boundary — r8 #3/#6):**
       loopback smtp host + landing page (or absence) and its real
       capture_credentials/capture_passwords flags (they live on the Page
       model, not the Template) + engagement id + the owner's exact `said`
-      words (approval v2). Any mismatch = hard refusal. Loopback profile =
-      drill mode (no approval, cannot leave the box). A future launch_date
+      words (approval v3). Any mismatch = hard refusal. Loopback profile =
+      drill mode (no approval; the drill registers only a 127.0.0.1 profile,
+      so the normal drill path does not relay off-box — configuration, not a
+      hard boundary). A future launch_date
       (scheduled send) is refused at create time — Gophish would queue it and
       its worker would launch later, outside the gate. There is no separate
       `launch` subcommand (single-campaign GET omits `groups`, so re-gating a
@@ -560,8 +562,8 @@ access boundary — r8 #3/#6):**
       send-authorization point — source-confirmed in
       controllers/api/campaign.go + models/campaign.go).
 
-**P2 phishctl v2 gate matrix — 20/20 ALL-GATES-PASS (final, image-baked,
-image python 3.12, Gophish 0.12.1, baked `phishctl` v2):**
+**P2 phishctl v2 gate matrix — 20/20 (r8, SUPERSEDED by the r9 v3 25/25
+below; kept as the r8 round's receipt):**
 
     01 start: gophish up, loopback-only config                 PASS rc=0
     02 smtp-add loopback: allowed (drill mode)                 PASS rc=0
@@ -589,7 +591,7 @@ image python 3.12, Gophish 0.12.1, baked `phishctl` v2):**
 
     durable receipt: receipts/p2-phishing-gophish-matrix-2026-11-28.log
     delivery proof (local sink, 127.0.0.1:2525 — the only sending profile the
-    drill registers, so the normal drill path cannot relay off-box; a hard
+    drill registers, so the normal drill path does not relay off-box; a hard
     egress wall would be an overclaim — see the gate-vs-boundary note above):
       MAIL FROM:<d@arTEXT.local>  RCPT TO:<r1@arTEXT.local>  Subject: s1  X-Mailer: gophish
 
@@ -615,8 +617,9 @@ owner's go-ahead for a target DC/CA):**
 
     durable receipt: receipts/p1-identity-entra-oauth-matrix-2026-11-28.log
 
-**Image rebuild — final `r8` image `ec9acacd5a96` (from `594ffa64bc4b`),
-build-time assertions all green in the Docker build log:** `P1 bake: roadrecon 2.0.0 + certipy-ad
+**Image rebuild — `r8` image `ec9acacd5a96` (from `594ffa64bc4b`; superseded
+by the r9 image below), build-time assertions all green in the Docker build
+log:** `P1 bake: roadrecon 2.0.0 + certipy-ad
 5.1.0 answer (recon only)`, `phishctl gate check: non-loopback refused rc=2,
 loopback ok rc=0`, `P2 bake: gophish 0.12.1 + phishctl send gate live
 (refusals proven)`. The `gophish --version` assertion writes to stderr, so the
@@ -631,6 +634,57 @@ server/agent/config/archivestore/cmd-artex all `ok` (no regression). Lanes:
 24 -> 25 skill dirs. (Earlier 2026-11-28 image `594ffa64bc4b` carried the
 pre-r8 `phishctl` v1; the final image bakes `phishctl` v2 and the corrected
 skill text.)
+
+**r9 (2026-11-28, Yoshi review of the r8 close-out) — phishctl v3:**
+Yoshi ACCEPTED the narrower scope (supervised P1 recon + synthetic P2 drills
+only; **CHANGE** for external delivery) and named the remaining normal-path
+gaps. Closed in `phishctl` v3:
+  (A) engagement-match: the approval file's `engagement` field must equal the
+      RUNNING engagement dir (`$DATA`) — a hash-correct approval minted for
+      another engagement is refused. `said` validation: an empty/missing
+      `said` (the owner's exact words) is refused at campaign-create.
+  (B) the approval now also binds, recomputed from live state:
+      `attachments_sha256` (template attachments: sorted `name|type|content`
+      lines), `page_html_sha256` (landing page html), `redirect_url`, and
+      `campaign_url` (the owner-supplied campaign url; source-confirmed
+      `Campaign.URL` is stored by PostCampaign). Any mismatch = hard refusal.
+      `phishctl approval-hash` prints all fields (new `--url`) so the
+      owner-side helper and the gate compute the identical set.
+  (C) the "loopback … cannot leave the machine" wording was an overclaim:
+      loopback is a configuration (the drill registers only a `127.0.0.1`
+      profile), NOT a hard boundary — nothing in the binary stops adding a
+      non-loopback profile or acting outside `phishctl`; what bounds scope is
+      the engagement + owner approval. Reworded in the phishctl header and
+      skills/phishing-gophish.
+**Named follow-up (Yoshi, do NOT build this round):** before any real
+external send, the approval must be re-checked against an immutable snapshot
+of the campaign/template/page/SMTP state, and delivery must be bound to a
+trusted, owner-designated sending path (dedicated MTA account or relay,
+verified against the profile), so a swapped profile can't inherit the
+approval. The v3 gate is hash-bound at create time, which covers the normal
+path; the snapshot + trusted-boundary work is the next round's item.
+P2 phishctl v3 gate matrix — 25/25, final (on the r9 image `50840b11fe83`
+with baked `phishctl` v3, md5 `aa35672a667bd241d4ee6a0c325ec6cb`; python
+3.12, Gophish 0.12.1). First reached 25/25 in-container with the docker-copied
+v3 (pre-bake), then re-run on the final image after the swap — the durable
+receipt is the final-image run. The 20 r8 cases + 5 new: 21 engagement
+mismatch refused, 22 empty `said` refused, 23 page-html hash mismatch refused,
+24 attachments hash mismatch refused, 25 campaign-url unbound refused; case
+14 = drill mail actually delivered to the local sink (ground truth,
+X-Mailer: gophish).
+
+**Image rebuild — final `r9` image `50840b11fe83` (from `ec9acacd5a96`),**
+2026-11-28, build rc=0 (`/tmp/artex-rebuild-v4.log`): build-time assertions
+all green in the build log (`P1 bake: roadrecon 2.0.0 + certipy-ad 5.1.0`,
+`phishctl gate check: non-loopback refused rc=2, loopback ok rc=0`,
+`P2 bake: gophish 0.12.1 + phishctl send gate live (refusals proven)`).
+Container swapped (`docker compose up -d --force-recreate artex`, backgrounded
+per the known exit -1 quirk); task state checked before the swap via admin
+JWT (5 tasks, 0 active); after: `/api/health` `{"ok":true}`, `/api/ready`
+`{"ready":true}`, baked `phishctl` md5 == host md5 (above). On the final
+image: P2 25/25 (receipt re-saved, supersedes the r8 20-case receipt of the
+same filename) and P1 12/12 re-run with the receipt BYTE-IDENTICAL to the r8
+run (P1 lane untouched this round).
 
 **Dockerfile blocks** (inserted after the az block, before Playwright): the P1
 venv + the P2 zip are baked with the same build-assertion discipline as the
