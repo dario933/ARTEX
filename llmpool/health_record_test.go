@@ -53,6 +53,29 @@ func TestRecordCallPolicy(t *testing.T) {
 			t.Fatalf("state=%+v after a cancel, want the failure kept", st)
 		}
 	})
+	t.Run("atomic cancel keeps failure and open breaker", func(t *testing.T) {
+		reg := seed(t)
+		reg.RecordCall(ctx, 7, false, false, context.Canceled)
+		if st := reg.Get(7); st.Fails != 1 || st.Trips != 0 {
+			t.Fatalf("state=%+v after atomic context.Canceled, want failure kept", st)
+		}
+		reg.RecordCall(ctx, 7, false, false, context.DeadlineExceeded)
+		if st := reg.Get(7); st.Fails != 1 || st.Trips != 0 {
+			t.Fatalf("state=%+v after atomic context.DeadlineExceeded, want failure kept", st)
+		}
+		// Even with an open breaker and a cancelled ctx wrapping another error,
+		// a cancelled atomic call must not call Pass and clear the open breaker.
+		reg.Trip(7, "401", true)
+		if !reg.IsOpen(7) {
+			t.Fatal("expected breaker to be open")
+		}
+		cancelledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		reg.RecordCall(cancelledCtx, 7, false, false, fmt.Errorf("request aborted: %w", context.Canceled))
+		if !reg.IsOpen(7) || reg.Get(7).Trips != 1 {
+			t.Fatalf("state=%+v after cancelled atomic call, want open breaker preserved", reg.Get(7))
+		}
+	})
 	t.Run("committed stream failure keeps", func(t *testing.T) {
 		reg := seed(t)
 		reg.RecordCall(ctx, 7, true, true, soft)

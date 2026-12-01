@@ -20,6 +20,7 @@ BIN=./artex
 MAX_DELAY=60
 
 child=0
+sleep_pid=0
 stopping=0
 
 # Forward stop signals to artex itself.
@@ -32,11 +33,15 @@ forward() {
 	if [ "$child" -ne 0 ]; then
 		kill -TERM "$child" 2>/dev/null || true
 	fi
+	if [ "$sleep_pid" -ne 0 ]; then
+		kill -TERM "$sleep_pid" 2>/dev/null || true
+	fi
 }
 trap forward INT TERM
 
 delay=1
 while :; do
+	started=$(date +%s)
 	"$BIN" "$@" &
 	child=$!
 
@@ -55,6 +60,12 @@ while :; do
 		exit 0
 	fi
 
+	# Reset backoff if the child stayed healthy for at least 60 seconds.
+	now=$(date +%s)
+	if [ $((now - started)) -ge 60 ]; then
+		delay=1
+	fi
+
 	case "$code" in
 		0)
 			echo "[artex] exited normally"
@@ -62,7 +73,14 @@ while :; do
 			;;
 		*)
 			echo "[artex] abnormal exit (code=$code), restarting in ${delay}s" >&2
-			sleep "$delay"
+			sleep "$delay" &
+			sleep_pid=$!
+			wait "$sleep_pid" 2>/dev/null || true
+			sleep_pid=0
+			if [ "$stopping" -eq 1 ]; then
+				echo "[artex] stopped"
+				exit 0
+			fi
 			delay=$((delay * 2))
 			[ "$delay" -gt "$MAX_DELAY" ] && delay=$MAX_DELAY
 			;;

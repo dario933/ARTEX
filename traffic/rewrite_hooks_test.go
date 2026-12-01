@@ -276,6 +276,58 @@ func OnRequest(req *Request) error {
 	}
 }
 
+func TestTamperHookPreservesPercentEncodedPathOnHeaderOnlyMutation(t *testing.T) {
+	hs, errs := CompileHooks([]HookDef{
+		{
+			ID:       31,
+			Name:     "hdr-only",
+			Enabled:  true,
+			Phase:    rewrite.PhaseRequest,
+			Priority: 1,
+			Source: `package hook
+func OnRequest(req *Request) error {
+	req.SetHeader("X-Seen-Path", req.Path)
+	return nil
+}`,
+		},
+	}, []byte("test-key-32-bytes-00000000000000"))
+	if len(errs) != 0 {
+		t.Fatalf("CompileHooks: %v", errs)
+	}
+
+	raw := "https://api.example.test/items/a%2Fb/c%25d/e%3Ff/g%23h?k=1&v=2"
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origURI := u.RequestURI()
+	in := rewrite.Input{
+		Request: rewrite.Request{
+			Method: "GET",
+			URL:    u,
+			Header: http.Header{},
+		},
+	}
+	res := hs.Apply(rewrite.PhaseRequest, in, nil)
+	if !res.Changed {
+		t.Fatalf("expected header change, got %+v", res)
+	}
+	if got := res.Request.URL.RequestURI(); got != origURI {
+		t.Fatalf("RequestURI = %q, want %q (percent-encoding corrupted)", got, origURI)
+	}
+	if got := res.Request.Header.Get("X-Seen-Path"); got != "/items/a%2Fb/c%25d/e%3Ff/g%23h" {
+		t.Fatalf("vmReq.Path = %q, want escaped path", got)
+	}
+	for _, line := range res.Lines {
+		if line.Field == "url" {
+			t.Fatalf("unexpected spurious url trace line: %+v", line)
+		}
+		if line.Outcome == rewrite.OutcomeError {
+			t.Fatalf("unexpected hook error line: %+v", line)
+		}
+	}
+}
+
 func waitProxyReady(t *testing.T, addr string) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)

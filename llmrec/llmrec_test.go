@@ -198,3 +198,17 @@ FROM llm_usage WHERE profile_name=$1`, profile).Scan(&count, &input, &output, &w
 		}
 	}
 }
+
+// Regression test for Bug 6: Recorder.record must guard against nil pg when
+// body recording is enabled.
+func TestRecorderWithNilPGAndRecordingEnabledDoesNotPanic(t *testing.T) {
+	rec := Wrap(meteredStreamProvider{}, nil, "fixture", "profile", "", "", nil)
+	for _, err := range rec.Stream(context.Background(), llm.CompletionRequest{}) {
+		if err != nil {
+			t.Fatalf("Stream() error: %v", err)
+		}
+	}
+	if _, _, _, err := rec.Complete(context.Background(), llm.CompletionRequest{}); err != nil {
+		t.Fatalf("Complete() error: %v", err)
+	}
+}

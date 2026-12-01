@@ -77,6 +77,9 @@ set -u
 GOPHISH_HOME=/opt/gophish
 GOPHISH_BIN=$GOPHISH_HOME/gophish
 DEFAULT_DATA=/opt/gophish-data
+if [ -z "${PHISHCTL_DATA:-}" ] && [ "$(id -u)" -ne 0 ] && [ ! -w "$DEFAULT_DATA" ]; then
+  DEFAULT_DATA="${HOME:-/tmp}/gophish-data"
+fi
 ADMIN_PORT=3333
 PHISH_PORT=8443
 
@@ -86,7 +89,7 @@ usage() {
   cat <<'EOF'
 phishctl <command>
   start [--data DIR]                     start gophish (127.0.0.1-only, per-engagement sqlite, random token)
-  stop                                   stop gophish
+  stop [--data DIR]                      stop gophish
   status [--campaign ID]                 campaign summaries (or one campaign summary)
   api <METHOD> <path> [json]             authenticated API pass-through (ALLOWLIST:
                                          GET reads, POST groups/, POST templates/,
@@ -109,6 +112,13 @@ die_gate() { echo "phishctl-gate: $*" >&2; exit 2; }
 die_usage() { echo "phishctl: $*" >&2; exit 3; }
 
 tokfile() { echo "$DATA/tok"; }
+pidfile() { echo "${1:-$DATA}/gophish.pid"; }
+
+pid_alive() {
+  local p="${1:-}"
+  case "$p" in ''|*[!0-9]*) return 1;; esac
+  kill -0 "$p" 2>/dev/null
+}
 
 need_running() {
   [ -f "$(tokfile)" ] || { echo "phishctl-gate: no engagement data at $DATA — run: phishctl start" >&2; exit 4; }
@@ -119,7 +129,20 @@ need_running() {
 auth() { echo "Authorization: Bearer $(cat "$(tokfile)")"; }
 
 is_loopback_host() {
-  local h="${1%%:*}"
+  local raw="$1" h
+  case "$raw" in
+    \[*\]:*) h="${raw#\[}"; h="${h%%\]*}" ;;
+    \[*\])   h="${raw#\[}"; h="${h%\]}" ;;
+    *:*)
+      if [ "${raw#*:}" != "${raw##*:}" ]; then
+        h="$raw"
+      else
+        h="${raw%%:*}"
+      fi
+      ;;
+    *) h="$raw" ;;
+  esac
+  h="$(printf '%s' "$h" | tr '[:upper:]' '[:lower:]')"
   [ "$h" = "127.0.0.1" ] || [ "$h" = "localhost" ] || [ "$h" = "::1" ]
 }
 
@@ -181,25 +204,29 @@ gate_smtp_host() {
   fi
   [ -n "$approval" ] || die_gate "non-loopback smtp host '$host' requires --approval FILE (owner-authorized external delivery)"
   [ -f "$approval" ] || die_gate "approval file not found: $approval"
-  local ahost aeng
-  ahost="$(json_field "$(cat "$approval")" 'd.get("smtp_host","")')"
-  aeng="$(json_field "$(cat "$approval")" 'd.get("engagement","")')"
+  local ahost aeng asaid
+  ahost="$(json_field "$(cat "$approval")" 'd.get("smtp_host","") if isinstance(d,dict) else ""')"
+  aeng="$(json_field "$(cat "$approval")" 'd.get("engagement","") if isinstance(d,dict) else ""')"
+  asaid="$(json_field "$(cat "$approval")" 'd.get("said","").strip() if isinstance(d,dict) and isinstance(d.get("said"),str) else ""')"
   [ -n "$aeng" ] || die_gate "approval file has no engagement id"
+  [ "$DATA" = "$aeng" ] || die_gate "approval engagement '$aeng' != running engagement '$DATA' — approval not valid for this engagement"
+  [ -n "$asaid" ] || die_gate "approval 'said' is empty — the owner's exact words authorizing this send are required"
   [ "$ahost" = "$host" ] || die_gate "approval smtp_host '$ahost' != requested '$host'"
-  echo "phishctl-gate: non-loopback smtp host allowed by $approval (engagement=$aeng)"
+  echo "phishctl-gate: non-loopback smtp host allowed by $approval (engagement=$aeng, said present)"
 }
 
 # Gate: campaign-create. Loopback smtp profile -> free (drill). Non-loopback ->
 # full hash binding against the approval file, computed from LIVE server state.
 gate_campaign() {
   local approval="$1" cjson="$2"
-  local tmplname smtpname
+  local tmplname smtpname has_groups
   tmplname="$(json_field "$cjson" 'd["template"]["name"]')" || die_gate "campaign json must set template.name"
   smtpname="$(json_field "$cjson" 'd["smtp"]["name"]')" || die_gate "campaign json must set smtp.name"
   [ -n "$tmplname" ] && [ -n "$smtpname" ] \
     || die_gate "campaign json missing template.name / smtp.name"
-  json_field "$cjson" 'isinstance(d.get("groups"),list) and d.get("groups")' >/dev/null \
-    || die_gate "campaign json must set a non-empty groups list"
+  has_groups="$(json_field "$cjson" '"yes" if isinstance(d,dict) and isinstance(d.get("groups"),list) and len(d.get("groups"))>0 else ""')" \
+    || die_gate "campaign json is not valid JSON"
+  [ "$has_groups" = "yes" ] || die_gate "campaign json must set a non-empty groups list"
 
   # Scheduled campaigns: PostCampaign sets Status=Queued when launch_date is
   # in the future, and the Gophish WORKER launches it later — outside this
@@ -299,7 +326,7 @@ print(hashlib.sha256("\n".join(sorted(hs)).encode()).hexdigest())')" || die_gate
   a_page_f="$(json_field "$(cat "$approval")" 'd.get("page") or ""')"
   a_cc="$(json_field "$(cat "$approval")" 'd.get("capture","")')"
   a_cp="$(json_field "$(cat "$approval")" 'd.get("capture_passwords","")')"
-  a_said="$(json_field "$(cat "$approval")" 'd.get("said","")')"
+  a_said="$(json_field "$(cat "$approval")" 'd.get("said","").strip() if isinstance(d,dict) and isinstance(d.get("said"),str) else ""')"
   [ -n "$a_eng" ] || die_gate "approval has no engagement id"
   # Engagement must be the RUNNING engagement dir (Yoshi r9): a hash-correct
   # approval minted for another engagement is not valid for this one.
@@ -330,6 +357,12 @@ print(hashlib.sha256("\n".join(sorted(hs)).encode()).hexdigest())')" || die_gate
 # name into the campaign approval.
 api_allowed() { # method path
   local m="$1" p="$2"
+  # Strictly validate path to prevent SSRF / Bearer token exfiltration via
+  # @host, whitespace, control characters, query tricks, or path traversal.
+  case "$p" in
+    *$'\n'*|*$'\r'*|*..*) return 1;;
+  esac
+  [[ "$p" =~ ^/api/[A-Za-z0-9/_-]+$ ]] || return 1
   [ "$m" = "GET" ] && return 0
   [ "$m" = "POST" ] && [ "$p" = "/api/groups/" ] && return 0
   [ "$m" = "POST" ] && [ "$p" = "/api/templates/" ] && return 0
@@ -338,64 +371,139 @@ api_allowed() { # method path
 }
 
 cmd_start() {
-  local dir="$DEFAULT_DATA"
+  local dir="$DATA"
   while [ $# -gt 0 ]; do
     case "$1" in
-      --data) dir="$2"; shift 2;;
+      --data) [ $# -ge 2 ] || die_usage "start: --data requires a value"; dir="$2"; shift 2;;
       *) die_usage "start: unknown arg $1";;
     esac
   done
   mkdir -p "$dir"
-  [ -f "$dir/tok" ] && die_gate "engagement already started at $dir (stop first)"
-  local tok
-  tok="$(python3 -c 'import secrets;print(secrets.token_hex(16))')"
-  printf '%s' "$tok" > "$dir/tok"
-  chmod 0600 "$dir/tok"
-  cat > "$dir/config.json" <<EOF
-{
-  "admin_server": { "listen_url": "127.0.0.1:$ADMIN_PORT", "use_tls": false },
-  "phish_server": { "listen_url": "127.0.0.1:$PHISH_PORT", "use_tls": false },
-  "db_name": "sqlite3", "db_path": "$dir/gophish.db", "migrations_prefix": "db/db_"
+  local pf
+  pf="$(pidfile "$dir")"
+  if [ -f "$pf" ]; then
+    local oldpid
+    oldpid="$(cat "$pf" 2>/dev/null || true)"
+    if pid_alive "$oldpid"; then
+      die_gate "engagement already running at $dir (pid $oldpid; stop first)"
+    fi
+    rm -f "$pf"
+  fi
+  local tok created_tok=0
+  if [ -f "$dir/tok" ] && [ -f "$dir/gophish.db" ]; then
+    tok="$(cat "$dir/tok")"
+  else
+    tok="$(python3 -c 'import secrets;print(secrets.token_hex(16))')"
+    printf '%s' "$tok" > "$dir/tok"
+    chmod 0600 "$dir/tok"
+    created_tok=1
+  fi
+  python3 - "$ADMIN_PORT" "$PHISH_PORT" "$dir/gophish.db" > "$dir/config.json" <<'PY'
+import json, sys
+admin_port, phish_port, db_path = sys.argv[1:4]
+cfg = {
+    "admin_server": {"listen_url": f"127.0.0.1:{admin_port}", "use_tls": False},
+    "phish_server": {"listen_url": f"127.0.0.1:{phish_port}", "use_tls": False},
+    "db_name": "sqlite3",
+    "db_path": db_path,
+    "migrations_prefix": "db/db_",
 }
-EOF
+print(json.dumps(cfg, indent=2))
+PY
   chmod 0644 "$dir/config.json"
-  export GOPHISH_INITIAL_ADMIN_API_TOKEN="$tok"
-  # < /dev/null: the long-lived gophish child must not inherit the caller's
-  # stdin/stdout pipes — if the wrapper is invoked inside $(...) or piped, a
-  # child holding the write-end keeps the pipe open and the caller hangs.
-  # setsid detaches it into its own session so it survives the wrapper exit.
-  ( cd "$GOPHISH_HOME" && setsid "$GOPHISH_BIN" --config "$dir/config.json" \
-      > "$dir/gophish.log" 2>&1 < /dev/null & )
+  # Launch gophish detached (start_new_session=True, stdin=/dev/null, stdout/stderr
+  # redirected to gophish.log) and record its exact PID so stop/restart is deterministic.
+  local gpid
+  gpid="$(GOPHISH_INITIAL_ADMIN_API_TOKEN="$tok" python3 - "$GOPHISH_HOME" "$GOPHISH_BIN" "$dir/config.json" "$dir/gophish.log" <<'PY'
+import subprocess, sys
+cwd, bin_path, cfg, log_path = sys.argv[1:5]
+with open(log_path, "ab") as lf:
+    p = subprocess.Popen(
+        [bin_path, "--config", cfg],
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=lf,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+print(p.pid)
+PY
+)" || {
+    rm -f "$pf"
+    [ "$created_tok" -eq 1 ] && rm -f "$dir/tok" "$dir/config.json"
+    die_gate "failed to launch gophish (see $dir/gophish.log)"
+  }
+  printf '%s\n' "$gpid" > "$pf"
   local i
   for i in $(seq 1 30); do
     sleep 0.5
+    if ! pid_alive "$gpid"; then
+      rm -f "$pf"
+      [ "$created_tok" -eq 1 ] && rm -f "$dir/tok" "$dir/config.json"
+      die_gate "gophish exited during startup (see $dir/gophish.log)"
+    fi
     if curl -s -m 2 -o /dev/null "http://127.0.0.1:$ADMIN_PORT/api/campaigns/"; then
-      echo "phishctl: gophish up (127.0.0.1:$ADMIN_PORT / 127.0.0.1:$PHISH_PORT), engagement=$dir"
+      echo "phishctl: gophish up (127.0.0.1:$ADMIN_PORT / 127.0.0.1:$PHISH_PORT), engagement=$dir, pid=$gpid"
       return 0
     fi
   done
+  kill -TERM "$gpid" 2>/dev/null || true
+  sleep 0.2
+  kill -KILL "$gpid" 2>/dev/null || true
+  rm -f "$pf"
+  [ "$created_tok" -eq 1 ] && rm -f "$dir/tok" "$dir/config.json"
   die_gate "gophish did not answer on 127.0.0.1:$ADMIN_PORT within 15s (see $dir/gophish.log)"
 }
 
 cmd_stop() {
-  # -x: exact process-name match only. Never use pkill -f here — a calling
-  # shell whose argv contains "gophish --config" (scripts, wrappers, heredocs)
-  # would match the -f pattern and kill itself. Ports are fixed per image, so
-  # at most one gophish can run at a time; -x targets exactly it.
-  pkill -x gophish 2>/dev/null
+  local dir="$DATA"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --data) [ $# -ge 2 ] || die_usage "stop: --data requires a value"; dir="$2"; shift 2;;
+      *) die_usage "stop: unknown arg $1";;
+    esac
+  done
+  local pf pid i
+  pf="$(pidfile "$dir")"
+  if [ -f "$pf" ]; then
+    pid="$(cat "$pf" 2>/dev/null || true)"
+    if pid_alive "$pid"; then
+      kill -TERM "$pid" 2>/dev/null || true
+      for i in $(seq 1 20); do
+        pid_alive "$pid" || break
+        sleep 0.2
+      done
+      if pid_alive "$pid"; then
+        kill -KILL "$pid" 2>/dev/null || true
+      fi
+    fi
+    rm -f "$pf"
+  else
+    # Fallback for an untracked instance: exact process-name match only (never -f).
+    pkill -x gophish 2>/dev/null || true
+  fi
   echo "phishctl: gophish stopped"
   return 0
 }
 
 cmd_status() {
   need_running
-  local id="${2:-}"
+  local id=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --campaign) [ $# -ge 2 ] || die_usage "status: --campaign requires a campaign ID"; id="$2"; shift 2;;
+      *) die_usage "status: unknown arg $1 (expected [--campaign ID])";;
+    esac
+  done
+  local rc=0
   if [ -n "$id" ]; then
-    curl -s -m 8 -H "$(auth)" "http://127.0.0.1:$ADMIN_PORT/api/campaigns/$id/summary"
+    [[ "$id" =~ ^[0-9]+$ ]] || die_usage "status: --campaign ID must be numeric (got '$id')"
+    curl -sS -m 8 -H "$(auth)" "http://127.0.0.1:$ADMIN_PORT/api/campaigns/$id/summary" || rc=$?
   else
-    curl -s -m 8 -H "$(auth)" "http://127.0.0.1:$ADMIN_PORT/api/campaigns/summary"
+    curl -sS -m 8 -H "$(auth)" "http://127.0.0.1:$ADMIN_PORT/api/campaigns/summary" || rc=$?
   fi
   echo
+  return "$rc"
 }
 
 cmd_api() {
@@ -403,13 +511,15 @@ cmd_api() {
   local method="$1" path="$2" body="${3:-}"
   [ -n "$method" ] && [ -n "$path" ] || die_usage "api: METHOD and path required"
   api_allowed "$method" "$path" \
-    || die_gate "api pass-through allows only GET reads, POST /api/groups/, POST /api/templates/, POST /api/pages/ — '$method $path' refused; use the dedicated subcommands (smtp-add / campaign-create)"
+    || die_gate "api pass-through allows only GET reads (matching ^/api/[A-Za-z0-9/_-]+$), POST /api/groups/, POST /api/templates/, POST /api/pages/ — '$method $path' refused; use the dedicated subcommands (smtp-add / campaign-create)"
+  local rc=0
   if [ -n "$body" ]; then
-    curl -s -m 15 -X "$method" -H "$(auth)" -H "Content-Type: application/json" -d "$body" "http://127.0.0.1:$ADMIN_PORT$path"
+    curl -sS -m 15 -X "$method" -H "$(auth)" -H "Content-Type: application/json" -d "$body" "http://127.0.0.1:$ADMIN_PORT$path" || rc=$?
   else
-    curl -s -m 15 -X "$method" -H "$(auth)" "http://127.0.0.1:$ADMIN_PORT$path"
+    curl -sS -m 15 -X "$method" -H "$(auth)" "http://127.0.0.1:$ADMIN_PORT$path" || rc=$?
   fi
   echo
+  return "$rc"
 }
 
 cmd_smtp_add() {
@@ -417,20 +527,21 @@ cmd_smtp_add() {
   local name="" host="" from="" approval=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      --name) name="$2"; shift 2;;
-      --host) host="$2"; shift 2;;
-      --from) from="$2"; shift 2;;
-      --approval) approval="$2"; shift 2;;
+      --name) [ $# -ge 2 ] || die_usage "smtp-add: --name requires a value"; name="$2"; shift 2;;
+      --host) [ $# -ge 2 ] || die_usage "smtp-add: --host requires a value"; host="$2"; shift 2;;
+      --from) [ $# -ge 2 ] || die_usage "smtp-add: --from requires a value"; from="$2"; shift 2;;
+      --approval) [ $# -ge 2 ] || die_usage "smtp-add: --approval requires a value"; approval="$2"; shift 2;;
       *) die_usage "smtp-add: unknown arg $1";;
     esac
   done
   [ -n "$name" ] && [ -n "$host" ] || die_usage "smtp-add: --name and --host required"
   gate_smtp_host "$host" "$approval"
   [ -n "$from" ] || from="phish@127.0.0.1"
-  local body
+  local body rc=0
   body="$(python3 -c 'import json,sys;print(json.dumps({"name":sys.argv[1],"interface_type":"SMTP","host":sys.argv[2],"from_address":sys.argv[3],"headers":[]}))' "$name" "$host" "$from")"
-  curl -s -m 15 -X POST -H "$(auth)" -H "Content-Type: application/json" -d "$body" "http://127.0.0.1:$ADMIN_PORT/api/smtp/"
+  curl -sS -m 15 -X POST -H "$(auth)" -H "Content-Type: application/json" -d "$body" "http://127.0.0.1:$ADMIN_PORT/api/smtp/" || rc=$?
   echo
+  return "$rc"
 }
 
 cmd_campaign_create() {
@@ -438,16 +549,17 @@ cmd_campaign_create() {
   local approval="" body=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      --approval) approval="$2"; shift 2;;
+      --approval) [ $# -ge 2 ] || die_usage "campaign-create: --approval requires a value"; approval="$2"; shift 2;;
       *) body="$1"; shift;;
     esac
   done
   [ -n "$body" ] && [ -f "$body" ] || die_usage "campaign-create: pass the campaign JSON file"
-  local cjson
+  local cjson rc=0
   cjson="$(cat "$body")"
   gate_campaign "$approval" "$cjson"
-  curl -s -m 15 -X POST -H "$(auth)" -H "Content-Type: application/json" -d "$cjson" "http://127.0.0.1:$ADMIN_PORT/api/campaigns/"
+  curl -sS -m 15 -X POST -H "$(auth)" -H "Content-Type: application/json" -d "$cjson" "http://127.0.0.1:$ADMIN_PORT/api/campaigns/" || rc=$?
   echo
+  return "$rc"
 }
 
 cmd_approval_hash() {
@@ -456,13 +568,13 @@ cmd_approval_hash() {
   local grps=()
   while [ $# -gt 0 ]; do
     case "$1" in
-      --group) grps+=("$2"); shift 2;;
-      --template) tmpl="$2"; shift 2;;
-      --from) from="$2"; shift 2;;
-      --smtp) smtphost="$2"; shift 2;;
-      --page) page="$2"; shift 2;;
-      --engagement) engagement="$2"; shift 2;;
-      --url) url="$2"; shift 2;;
+      --group) [ $# -ge 2 ] || die_usage "approval-hash: --group requires a value"; grps+=("$2"); shift 2;;
+      --template) [ $# -ge 2 ] || die_usage "approval-hash: --template requires a value"; tmpl="$2"; shift 2;;
+      --from) [ $# -ge 2 ] || die_usage "approval-hash: --from requires a value"; from="$2"; shift 2;;
+      --smtp) [ $# -ge 2 ] || die_usage "approval-hash: --smtp requires a value"; smtphost="$2"; shift 2;;
+      --page) [ $# -ge 2 ] || die_usage "approval-hash: --page requires a value"; page="$2"; shift 2;;
+      --engagement) [ $# -ge 2 ] || die_usage "approval-hash: --engagement requires a value"; engagement="$2"; shift 2;;
+      --url) [ $# -ge 2 ] || die_usage "approval-hash: --url requires a value"; url="$2"; shift 2;;
       *) die_usage "approval-hash: unknown arg $1";;
     esac
   done
@@ -519,7 +631,7 @@ print(hashlib.sha256("\n".join(sorted(hs)).encode()).hexdigest())')"
 cmd="$1"; shift
 case "$cmd" in
   start) cmd_start "$@";;
-  stop) cmd_stop;;
+  stop) cmd_stop "$@";;
   status) cmd_status "$@";;
   api) [ $# -ge 2 ] || die_usage "api: METHOD path [json]"; cmd_api "$@";;
   smtp-add) cmd_smtp_add "$@";;

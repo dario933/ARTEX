@@ -212,8 +212,21 @@ func rotateGroups(in []*Member, n uint64) []*Member {
 // typed error, so the string is what we have.
 var statusRe = regexp.MustCompile(`status (\d{3})`)
 
+type httpStatusError interface {
+	HTTPStatus() int
+}
+
 // statusOf returns the HTTP status carried by err, or 0 if it isn't one.
 func statusOf(err error) int {
+	if err == nil {
+		return 0
+	}
+	var se httpStatusError
+	if errors.As(err, &se) {
+		if code := se.HTTPStatus(); code > 0 {
+			return code
+		}
+	}
 	m := statusRe.FindStringSubmatch(err.Error())
 	if m == nil {
 		return 0

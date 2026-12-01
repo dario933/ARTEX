@@ -93,6 +93,7 @@ PASSIVE_MAX_DURATION=120  # seconds
 # headroom, and hard-caps any runaway (the 19 GB / 30+ min incident is a
 # PARTIAL + rc=4 now, not an unbounded run).
 TIMEOUT=600
+TIMEOUT_EXPLICIT=0
 # (v3 note: value checks are explicit `[ $# -ge 2 ] || die` — the v2 form
 #  `${2:$(die ...)}` ran die in a SUBSHELL, so its `exit 2` never stopped the
 #  parent and the empty value was assigned anyway; caught by the round-2
@@ -108,14 +109,14 @@ while [ $# -gt 0 ]; do
     --format)      [ $# -ge 2 ] || die "--format requires a value"; FORMAT="$2"; shift 2;;
     --output)      [ $# -ge 2 ] || die "--output requires a value"; OUTPUT="$2"; shift 2;;
     --max-children) [ $# -ge 2 ] || die "--max-children requires a value"; MAX_CHILDREN="$2"; shift 2;;
-    --timeout)      [ $# -ge 2 ] || die "--timeout requires a value"; TIMEOUT="$2"; shift 2;;
+    --timeout)      [ $# -ge 2 ] || die "--timeout requires a value"; TIMEOUT="$2"; TIMEOUT_EXPLICIT=1; shift 2;;
     -h|--help)
       echo "zap-cli: -t/--target URL  --scan-type baseline|full|api  [--daemon true|false] [--port N] [--format xml|json|html] [--output FILE] [--api-key KEY] [--max-children N] [--timeout SECS]"
       echo "  baseline = passive recon (spider+passive+report). full = +activeScan (10-min budget). api = loopback REST daemon."
       echo "  --max-children: PER-NODE spider child cap (default 30; ZAP applies it per tree node, not globally)."
-      echo "  --timeout: whole-process wall-clock cap in seconds (default 600). This is the AGGREGATE bound;"
+      echo "  --timeout: whole-process wall-clock cap in seconds (default 600; 900 for full). This is the AGGREGATE bound;"
       echo "    a run that hits it is PARTIAL (rc=4) — it may carry a report but cannot support 'no vulnerabilities'."
-      echo "  --api-key: *** lane only (X-ZAP-API-Key header; safe reads work keyless). Unknown args are refused (fail-closed)."
+      echo "  --api-key: api lane only (X-ZAP-API-Key header; safe reads work keyless). Unknown args are refused (fail-closed)."
       exit 0;;
     *)
       # v3 (Yoshi #8): NO passthrough. Extra args could reinject active
@@ -125,7 +126,12 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ "$TIMEOUT_EXPLICIT" -eq 0 ] && [ "$SCAN_TYPE" = "full" ]; then
+  TIMEOUT=900
+fi
+
 case "$PORT" in ''|*[!0-9]*) die "--port must be a number (got '$PORT')";; esac
+[ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || die "--port must be between 1 and 65535 (got '$PORT')"
 case "$MAX_CHILDREN" in ''|*[!0-9]*) die "--max-children must be a number (got '$MAX_CHILDREN')";; esac
 [ "$MAX_CHILDREN" -ge 1 ] || die "--max-children must be >= 1 (got '$MAX_CHILDREN')"
 case "$TIMEOUT" in ''|*[!0-9]*) die "--timeout must be a number (got '$TIMEOUT')";; esac
@@ -273,7 +279,8 @@ if [ -z "$RECEIVED" ]; then
 fi
 
 # --- GATE 3: structured content carrying THIS target's host ---
-THEHOST="$(printf '%s' "$TARGET" | sed -E 's#^https?://([^/:]+).*#\1#')"
+THEHOST="$(python3 -c 'import sys, urllib.parse; print((urllib.parse.urlsplit(sys.argv[1]).hostname or "").lower())' "$TARGET")"
+[ -n "$THEHOST" ] || die "target URL has no parseable hostname (got '$TARGET')"
 CONTENT_OK=1
 case "$TPL" in
   traditional-xml)
@@ -294,7 +301,7 @@ except Exception:
     sys.exit(1)
 if root.tag != "OWASPZAPReport":
     sys.exit(1)
-ok = any(el.tag == "site" and el.get("host") == thehost for el in root.iter("site"))
+ok = any(el.tag == "site" and (el.get("host") or "").lower() == thehost for el in root.iter("site"))
 sys.exit(0 if ok else 1)
 PY
     ;;
@@ -302,12 +309,12 @@ PY
     python3 - "$RECEIVED" "$THEHOST" <<'PY' || CONTENT_OK=0
 import json, sys
 d = json.load(open(sys.argv[1]))
-hosts = [s.get("@host") or s.get("host") for s in d.get("site", [])]
+hosts = [(s.get("@host") or s.get("host") or "").lower() for s in d.get("site", [])]
 sys.exit(0 if sys.argv[2] in hosts else 1)
 PY
     ;;
   traditional-html)
-    { grep -qF "ZAP by Checkmarx Scanning Report" "$RECEIVED" && grep -qF "$THEHOST" "$RECEIVED"; } || CONTENT_OK=0
+    { grep -qF "ZAP by Checkmarx Scanning Report" "$RECEIVED" && grep -qF -- "$THEHOST" "$RECEIVED"; } || CONTENT_OK=0
     ;;
 esac
 if [ "$CONTENT_OK" -ne 1 ]; then

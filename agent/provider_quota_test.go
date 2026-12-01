@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/transcript"
 )
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)
@@ -127,5 +128,57 @@ func TestProviderDoesNotRetryExplicitQuota429(t *testing.T) {
 	}
 	if got := requests.Load(); got != 1 {
 		t.Fatalf("explicit quota request retried %d times, want exactly one request", got)
+	}
+}
+
+func TestQuotaAwareTransportClonesRequestAndCaps429Body(t *testing.T) {
+	t.Parallel()
+	var seenSession, seenUA string
+	oversized := strings.Repeat("x", (128<<10)+17)
+	transport := quotaAwareTransport{
+		sessionHeaderKey: "X-Session-ID",
+		userAgent:        "artex-test/1.0",
+		base: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			seenSession = r.Header.Get("X-Session-ID")
+			seenUA = r.Header.Get("User-Agent")
+			return &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Status:     "429 Too Many Requests",
+				Body:       io.NopCloser(strings.NewReader(oversized)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	ctx := transcript.WithSessionID(context.Background(), "exp1-worker-i2")
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://example.invalid", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("User-Agent", "caller-ua")
+
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	// Caller's original request headers must remain untouched.
+	if got := req.Header.Get("X-Session-ID"); got != "" {
+		t.Fatalf("original request mutated with X-Session-ID=%q", got)
+	}
+	if got := req.Header.Get("User-Agent"); got != "caller-ua" {
+		t.Fatalf("original request User-Agent mutated to %q", got)
+	}
+	// Downstream transport saw the cloned headers.
+	if seenSession != "exp1-worker-i2" || seenUA != "artex-test/1.0" {
+		t.Fatalf("downstream saw session=%q ua=%q", seenSession, seenUA)
+	}
+	// 429 body read must be capped at 64 KiB.
+	gotBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotBody) != 64<<10 {
+		t.Fatalf("capped 429 body len=%d, want %d", len(gotBody), 64<<10)
 	}
 }

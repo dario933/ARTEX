@@ -17,6 +17,70 @@ var metadataAddrs = []netip.Addr{
 	netip.MustParseAddr("100.100.100.200"), // Alibaba Cloud
 }
 
+var (
+	nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
+	nat64LocalPrefix     = netip.MustParsePrefix("64:ff9b:1::/48")
+	sixToFourPrefix      = netip.MustParsePrefix("2002::/16")
+
+	thisNetworkPrefix = netip.MustParsePrefix("0.0.0.0/8")
+	reservedV4Prefix  = netip.MustParsePrefix("240.0.0.0/4")
+
+	nonPublicExtraPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("100.64.0.0/10"), // CGNAT / shared address space (RFC 6598)
+		netip.MustParsePrefix("192.0.0.0/24"),  // IETF Protocol Assignments (RFC 6890)
+		netip.MustParsePrefix("198.18.0.0/15"), // Benchmarking (RFC 2544)
+	}
+)
+
+// unwrapEmbeddedIPv4 extracts an IPv4 address embedded inside NAT64
+// (64:ff9b::/96, 64:ff9b:1::/48) or 6to4 (2002::/16) IPv6 addresses.
+func unwrapEmbeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
+	if !addr.Is6() {
+		return addr, false
+	}
+	b := addr.As16()
+	switch {
+	case nat64WellKnownPrefix.Contains(addr):
+		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
+	case nat64LocalPrefix.Contains(addr):
+		// RFC 6052 /96 layout (64:ff9b:1::a.b.c.d) has bytes 6..11 zeroed;
+		// /48 layout embeds IPv4 in bytes 6..7 and 9..10 with u-octet byte 8 == 0.
+		if b[6] == 0 && b[7] == 0 && b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0 {
+			return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
+		}
+		if b[8] == 0 {
+			return netip.AddrFrom4([4]byte{b[6], b[7], b[9], b[10]}), true
+		}
+		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
+	case sixToFourPrefix.Contains(addr):
+		return netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}), true
+	}
+	return addr, false
+}
+
+func forbiddenExemptionKind(addr netip.Addr) string {
+	switch {
+	case addr.IsLoopback():
+		return "a loopback"
+	case addr.IsUnspecified():
+		return "the unspecified"
+	case thisNetworkPrefix.Contains(addr):
+		return "a reserved (0.0.0.0/8)"
+	case addr.IsLinkLocalUnicast():
+		return "a link-local (metadata range)"
+	case addr.IsMulticast():
+		return "a multicast"
+	case reservedV4Prefix.Contains(addr):
+		return "a reserved (240.0.0.0/4)"
+	}
+	for _, m := range metadataAddrs {
+		if addr == m {
+			return "an instance-metadata"
+		}
+	}
+	return ""
+}
+
 // ValidateExemptionHost checks the host of an entry an operator adds to the
 // target-gate exemption list. host is expected in normalised form.
 //
@@ -26,8 +90,9 @@ var metadataAddrs = []netip.Addr{
 // checked here instead. A private unicast address is allowed: an internal
 // service the operator names on purpose (10.0.0.5:8080). Loopback, link-local
 // (169.254.0.0/16 holds the cloud metadata address 169.254.169.254; fe80::/10),
-// unspecified and multicast addresses are never accepted, nor are the metadata
-// addresses outside the link-local ranges. A host that is not an IP literal
+// unspecified, multicast, 0.0.0.0/8, 240.0.0.0/4 (including 255.255.255.255),
+// and instance-metadata addresses are never accepted (including when embedded
+// in IPv4-mapped, NAT64, or 6to4 IPv6 forms). A host that is not an IP literal
 // passes: names are the void rule's business.
 func ValidateExemptionHost(host string) error {
 	addr, err := netip.ParseAddr(host)
@@ -35,20 +100,10 @@ func ValidateExemptionHost(host string) error {
 		return nil
 	}
 	addr = addr.Unmap().WithZone("")
-	kind := ""
-	switch {
-	case addr.IsLoopback():
-		kind = "a loopback"
-	case addr.IsUnspecified():
-		kind = "the unspecified"
-	case addr.IsLinkLocalUnicast():
-		kind = "a link-local (metadata range)"
-	case addr.IsMulticast():
-		kind = "a multicast"
-	}
-	for _, m := range metadataAddrs {
-		if addr == m {
-			kind = "an instance-metadata"
+	kind := forbiddenExemptionKind(addr)
+	if kind == "" {
+		if embedded, ok := unwrapEmbeddedIPv4(addr); ok {
+			kind = forbiddenExemptionKind(embedded)
 		}
 	}
 	if kind != "" {
@@ -167,14 +222,37 @@ func (i *Interceptor) loadExemptions() (exemptions, error) {
 
 // IsNonPublicAddr reports whether addr is private (RFC1918, fc00::/7 unique
 // local), loopback, link-local (including 169.254.169.254 and fe80::/10),
-// unspecified, multicast, or a known instance-metadata address.
-// Invalid addresses are treated as non-public (fail closed).
+// unspecified, multicast, reserved (0.0.0.0/8, 100.64.0.0/10, 192.0.0.0/24,
+// 198.18.0.0/15, 240.0.0.0/4, local-use NAT64 64:ff9b:1::/48), a known
+// instance-metadata address, or an IPv6 NAT64/6to4 address wrapping any of
+// those IPv4 ranges. Invalid addresses are treated as non-public (fail closed).
 func IsNonPublicAddr(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return true
 	}
 	addr = addr.Unmap().WithZone("")
-	return addr.IsPrivate() || ValidateExemptionHost(addr.String()) != nil
+	if nat64LocalPrefix.Contains(addr) {
+		return true
+	}
+	if isNonPublicSingle(addr) {
+		return true
+	}
+	if embedded, ok := unwrapEmbeddedIPv4(addr); ok {
+		return isNonPublicSingle(embedded)
+	}
+	return false
+}
+
+func isNonPublicSingle(addr netip.Addr) bool {
+	if addr.IsPrivate() || forbiddenExemptionKind(addr) != "" {
+		return true
+	}
+	for _, p := range nonPublicExtraPrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 // voidsExemption reports whether one resolved address voids a stored

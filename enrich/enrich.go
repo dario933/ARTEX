@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -48,16 +49,20 @@ type Engine struct {
 	resolv *dnsx.DNSX
 	client *http.Client
 
-	jobs   chan job
-	cool   sync.Map // dedup/cooldown: "kind:id" -> time.Time (last run)
-	once   sync.Once
-	closed chan struct{}
+	jobs          chan job
+	cool          sync.Map // dedup/cooldown: "kind:id" -> time.Time (last run)
+	coolPruneMu   sync.Mutex
+	coolLastPrune time.Time
+	coolCount     atomic.Int64
+	once          sync.Once
+	closed        chan struct{}
 }
 
 const (
-	cooldown    = 5 * time.Minute
-	httpTimeout = 12 * time.Second
-	queueSize   = 1024
+	cooldown           = 5 * time.Minute
+	maxCooldownEntries = 10000
+	httpTimeout        = 12 * time.Second
+	queueSize          = 1024
 )
 
 // New builds the engine. proxy() returns the recording-proxy address to route HTTP
@@ -181,14 +186,53 @@ func (e *Engine) worker() {
 
 // onCooldown returns true (skip) if this (kind,id) ran within the cooldown window.
 func (e *Engine) onCooldown(j job) bool {
+	now := time.Now()
 	key := string(rune(j.kind)) + ":" + itoa(j.id)
 	if v, ok := e.cool.Load(key); ok {
-		if t, ok := v.(time.Time); ok && time.Since(t) < cooldown {
+		if t, ok := v.(time.Time); ok && now.Sub(t) < cooldown {
 			return true
 		}
+	} else {
+		e.coolCount.Add(1)
 	}
-	e.cool.Store(key, time.Now())
+	e.cool.Store(key, now)
+	e.maybePruneCooldown(now)
 	return false
+}
+
+// maybePruneCooldown deletes expired entries periodically or once the map
+// reaches maxCooldownEntries so cool cannot grow unbounded.
+func (e *Engine) maybePruneCooldown(now time.Time) {
+	if !e.coolPruneMu.TryLock() {
+		return
+	}
+	defer e.coolPruneMu.Unlock()
+	if !e.coolLastPrune.IsZero() && now.Sub(e.coolLastPrune) < cooldown && e.coolCount.Load() < maxCooldownEntries {
+		return
+	}
+	e.coolLastPrune = now
+	var remaining int64
+	e.cool.Range(func(k, v any) bool {
+		if t, ok := v.(time.Time); !ok || now.Sub(t) >= cooldown {
+			e.cool.Delete(k)
+			return true
+		}
+		remaining++
+		return true
+	})
+	if remaining > maxCooldownEntries {
+		excess := remaining - maxCooldownEntries
+		e.cool.Range(func(k, _ any) bool {
+			if excess <= 0 {
+				return false
+			}
+			e.cool.Delete(k)
+			excess--
+			remaining--
+			return true
+		})
+	}
+	e.coolCount.Store(remaining)
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }

@@ -9,7 +9,10 @@ import (
 )
 
 // Match strings.TrimSpace, including Unicode whitespace, in the published schema.
-const factWhitespace = "\t\n\v\f\r \u0085   -     　"
+// Use regex escapes for the 5 ASCII whitespace control characters instead of raw
+// bytes so JSON Schema regex engines such as vLLM/xgrammar do not reject raw
+// newlines inside character classes.
+const factWhitespace = `\t\n\v\f\r ` + "\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000"
 
 func factAssetIDSchema() map[string]any {
 	return map[string]any{

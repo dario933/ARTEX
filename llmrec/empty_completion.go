@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -12,6 +13,23 @@ import (
 // produced no observable output and no embedded error could be recovered from
 // the raw capture (e.g. body recording was off).
 var errEmptyCompletion = errors.New("llmrec: provider returned 200 OK but produced no output (no text, no tool call, zero usage); the response may have been swallowed by a gateway or safety policy")
+
+// EmbeddedProviderError represents a provider/gateway error embedded inside an
+// HTTP 200 SSE stream (such as OpenRouter's choices:[] + top-level "error").
+// It implements HTTPStatus() int so failover pools and retry classifiers can
+// inspect the embedded numeric HTTP status directly.
+type EmbeddedProviderError struct {
+	Status  int
+	Message string
+}
+
+func (e *EmbeddedProviderError) Error() string {
+	return fmt.Sprintf("llmrec: provider returned 200 OK but produced no output; the response carried an embedded provider error: %s", e.Message)
+}
+
+func (e *EmbeddedProviderError) HTTPStatus() int {
+	return e.Status
+}
 
 // diagnoseEmptyCompletion decides what happened when a Stream call ended
 // without error but produced no text, no thinking, no tool call, no stop
@@ -33,20 +51,55 @@ func diagnoseEmptyCompletion(ctx context.Context, capt *Capture) error {
 	if capt == nil {
 		return errEmptyCompletion
 	}
-	if msg := sseEmbeddedError(capt.RawResponse()); msg != "" {
-		return fmt.Errorf("llmrec: provider returned 200 OK but produced no output; the response carried an embedded provider error: %s", msg)
+	if msg, status := parseEmbeddedSSEError(capt.RawResponse()); msg != "" {
+		return &EmbeddedProviderError{Status: status, Message: msg}
 	}
 	return errEmptyCompletion
+}
+
+func parseEmbeddedHTTPStatus(code any) int {
+	switch v := code.(type) {
+	case float64:
+		n := int(v)
+		if float64(n) == v && n >= 100 && n <= 599 {
+			return n
+		}
+	case int:
+		if v >= 100 && v <= 599 {
+			return v
+		}
+	case int64:
+		if v >= 100 && v <= 599 {
+			return int(v)
+		}
+	case json.Number:
+		if n, err := strconv.Atoi(strings.TrimSpace(v.String())); err == nil && n >= 100 && n <= 599 {
+			return n
+		}
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 100 && n <= 599 {
+			return n
+		}
+	}
+	return 0
 }
 
 // sseEmbeddedError scans a raw SSE response body for a top-level "error" object
 // embedded in a data: frame and returns a compact, human-readable description,
 // or "" when no such error frame is present.
+func sseEmbeddedError(raw string) string {
+	msg, _ := parseEmbeddedSSEError(raw)
+	return msg
+}
+
+// parseEmbeddedSSEError scans a raw SSE response body for a top-level "error"
+// object embedded in a data: frame and returns its formatted description and
+// numeric HTTP status code (0 when absent or non-HTTP-status).
 //
 // Only the head of the body is scanned: an error frame arrives early (before any
 // content), and bounding the scan keeps a runaway successful stream from being
 // copied and searched in full.
-func sseEmbeddedError(raw string) string {
+func parseEmbeddedSSEError(raw string) (string, int) {
 	const scanLimit = 64 << 10
 	if len(raw) > scanLimit {
 		raw = raw[:scanLimit]
@@ -79,8 +132,11 @@ func sseEmbeddedError(raw string) string {
 		if e.Message == "" && e.Type == "" && e.Code == nil {
 			continue
 		}
+		status := parseEmbeddedHTTPStatus(e.Code)
 		var b strings.Builder
-		if e.Code != nil {
+		if status > 0 {
+			fmt.Fprintf(&b, "status %d: ", status)
+		} else if e.Code != nil {
 			fmt.Fprintf(&b, "(%v) ", e.Code)
 		}
 		msg := e.Message
@@ -107,7 +163,7 @@ func sseEmbeddedError(raw string) string {
 				fmt.Fprintf(&b, " [error_type=%s]", meta.ErrorType)
 			}
 		}
-		return b.String()
+		return b.String(), status
 	}
-	return ""
+	return "", 0
 }

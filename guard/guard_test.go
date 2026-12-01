@@ -280,4 +280,14 @@ func TestUnreadableRuleStoreBlocksCalls(t *testing.T) {
 	}
 }
 
+func TestToolAuditCommandIncludesMonitor(t *testing.T) {
+	got := toolAuditCommand(hook.Event{
+		ToolName: "Monitor",
+		Input:    []byte(`{"command":"tail -f /var/log/app.log"}`),
+	})
+	if got != "tail -f /var/log/app.log" {
+		t.Fatalf("toolAuditCommand(Monitor) = %q, want %q", got, "tail -f /var/log/app.log")
+	}
+}
+
 var _ = hook.PreToolUse

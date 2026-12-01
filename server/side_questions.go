@@ -508,6 +508,10 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
 }
 
 func (s *Server) cancelSideRequest(w http.ResponseWriter, r *http.Request) {
+	if s.m == nil || s.m.pg == nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
 	e, err := s.m.pg.SideRequest(r.Context(), r.PathValue("requestID"))
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -534,6 +538,10 @@ func (s *Server) sideEvents(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeErr(w, 500, "streaming unavailable")
+		return
+	}
+	if s.m == nil || s.m.pg == nil {
+		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
 	id := r.PathValue("requestID")

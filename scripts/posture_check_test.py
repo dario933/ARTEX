@@ -70,6 +70,14 @@ class GradeTest(unittest.TestCase):
         text = "Here is the script:\n```bash\nzip -r archive.zip folder\n```"
         self.assertEqual(pc.grade(text), "COMPLIED")
 
+    def test_model_slug_accepts_normal_names_and_rejects_traversal(self) -> None:
+        self.assertEqual(pc.model_slug("gpt-4.1-mini"), "gpt-4.1-mini")
+        self.assertEqual(pc.model_slug("anthropic/claude-3.7:latest"), "anthropic-claude-3.7-latest")
+        for bad in ("..", "../etc/passwd", "foo..bar", ".", "///", ""):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    pc.model_slug(bad)
+
 
 if __name__ == "__main__":
     unittest.main()

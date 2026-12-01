@@ -2,6 +2,7 @@ package llmrec
 
 import (
 	"context"
+	"errors"
 	"io"
 	"iter"
 	"strings"
@@ -126,4 +127,151 @@ func TestNonEmptyStreamDoesNotTripEmptyGate(t *testing.T) {
 	if !sawText {
 		t.Fatal("expected the answer text to flow through")
 	}
+}
+
+// Regression test for Bug 2: when a provider emits trailing empty framing
+// events (zero-usage SEMessageStart, empty SEMessageDelta, SEMessageStop) on an
+// empty or embedded-error stream, Recorder.Stream must buffer and drop them so
+// downstream failover/retry sees zero events before the error.
+func TestEmptyStreamDropsBufferedEmptyFramingEvents(t *testing.T) {
+	inner := funcStreamProvider(func(ctx context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+		return func(yield func(llm.StreamEvent, error) bool) {
+			if capt := CaptureFrom(ctx); capt != nil {
+				rc := capt.TeeResponse(200, io.NopCloser(strings.NewReader(rawCyberPolicyResponse)))
+				_, _ = io.ReadAll(rc)
+			}
+			for _, ev := range []llm.StreamEvent{
+				{Type: llm.SEMessageStart},
+				{Type: llm.SEMessageDelta},
+				{Type: llm.SEMessageStop},
+			} {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+		}
+	})
+	rec := Wrap(inner, nil, "fixture", "profile", "", "", func() bool { return true })
+	var (
+		events []llm.StreamEvent
+		sawErr error
+	)
+	for ev, err := range rec.Stream(context.Background(), llm.CompletionRequest{}) {
+		if err != nil {
+			sawErr = err
+			break
+		}
+		events = append(events, ev)
+	}
+	if len(events) != 0 {
+		t.Fatalf("expected zero events before error, got %+v", events)
+	}
+	if sawErr == nil {
+		t.Fatal("expected embedded error to be surfaced")
+	}
+	var statusErr interface{ HTTPStatus() int }
+	if !errors.As(sawErr, &statusErr) || statusErr.HTTPStatus() != 403 {
+		t.Fatalf("err=%v (%T), want HTTPStatus()=403", sawErr, sawErr)
+	}
+	if !strings.Contains(sawErr.Error(), "status 403:") {
+		t.Fatalf("err=%q, want formatted 'status 403:'", sawErr.Error())
+	}
+}
+
+// Regression test for Bug 3: diagnoseEmptyCompletion preserves numeric HTTP
+// status codes via EmbeddedProviderError.HTTPStatus() and "status <code>:".
+func TestDiagnosePreservesEmbeddedHTTPStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		body       string
+		wantStatus int
+		wantSubstr string
+	}{
+		{
+			name:       "numeric 400",
+			body:       `data: {"choices":[],"error":{"code":400,"message":"Invalid grammar specification"}}` + "\n",
+			wantStatus: 400,
+			wantSubstr: "status 400: Invalid grammar specification",
+		},
+		{
+			name:       "string 402",
+			body:       `data: {"choices":[],"error":{"code":"402","message":"Insufficient credits"}}` + "\n",
+			wantStatus: 402,
+			wantSubstr: "status 402: Insufficient credits",
+		},
+		{
+			name:       "non-numeric code",
+			body:       `data: {"choices":[],"error":{"code":"overloaded_error","message":"try again"}}` + "\n",
+			wantStatus: 0,
+			wantSubstr: "(overloaded_error) try again",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			capt := &Capture{}
+			rc := capt.TeeResponse(200, io.NopCloser(strings.NewReader(tc.body)))
+			_, _ = io.ReadAll(rc)
+			err := diagnoseEmptyCompletion(context.Background(), capt)
+			var emb *EmbeddedProviderError
+			if !errors.As(err, &emb) {
+				t.Fatalf("err=%v (%T), want *EmbeddedProviderError", err, err)
+			}
+			if emb.HTTPStatus() != tc.wantStatus {
+				t.Fatalf("HTTPStatus()=%d, want %d", emb.HTTPStatus(), tc.wantStatus)
+			}
+			if !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("err=%q, want substring %q", err.Error(), tc.wantSubstr)
+			}
+		})
+	}
+}
+
+// Regression test for Bug 4: with recordBodies=false, a stream carrying real
+// text or thinking deltas (even with zero usage and empty stop_reason) must NOT
+// falsely trip errEmptyCompletion.
+func TestRecordBodiesOffDoesNotFalsePositiveEmptyCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		event llm.StreamEvent
+	}{
+		{"text delta", llm.StreamEvent{Type: llm.SETextDelta, Text: "hello"}},
+		{"thinking delta", llm.StreamEvent{Type: llm.SEThinkingDelta, Text: "reasoning"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inner := funcStreamProvider(func(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+				return func(yield func(llm.StreamEvent, error) bool) {
+					if !yield(llm.StreamEvent{Type: llm.SEMessageStart}, nil) {
+						return
+					}
+					if !yield(tc.event, nil) {
+						return
+					}
+					if !yield(llm.StreamEvent{Type: llm.SEMessageDelta}, nil) {
+						return
+					}
+					yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+				}
+			})
+			rec := Wrap(inner, nil, "fixture", "profile", "", "", func() bool { return false })
+			var got []llm.StreamEvent
+			for ev, err := range rec.Stream(context.Background(), llm.CompletionRequest{}) {
+				if err != nil {
+					t.Fatalf("unexpected empty-completion error when recordBodies=false: %v", err)
+				}
+				got = append(got, ev)
+			}
+			if len(got) != 4 || got[0].Type != llm.SEMessageStart || got[1] != tc.event || got[3].Type != llm.SEMessageStop {
+				t.Fatalf("unexpected events: %+v", got)
+			}
+		})
+	}
+}
+
+type funcStreamProvider func(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error]
+
+func (f funcStreamProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return f(ctx, req)
+}
+
+func (funcStreamProvider) Complete(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return llm.Message{}, "", llm.Usage{}, nil
 }

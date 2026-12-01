@@ -192,7 +192,11 @@ func (s *socks5Server) handleUDPAssociate(client net.Conn, reqAtyp byte, reqHost
 	}
 	if expectedClientIP == nil {
 		if rtcp, ok := client.RemoteAddr().(*net.TCPAddr); ok && rtcp != nil {
-			expectedClientIP = rtcp.IP.To4()
+			if ip4 := rtcp.IP.To4(); ip4 != nil {
+				expectedClientIP = ip4
+			} else if rtcp.IP.IsLoopback() {
+				expectedClientIP = net.IPv4(127, 0, 0, 1)
+			}
 		}
 	}
 

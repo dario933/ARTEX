@@ -895,3 +895,245 @@ func TestRawTCPAtomicBlobSpillConcurrent(t *testing.T) {
 		t.Fatalf("blob content mismatch: got %d bytes, want %d", len(got), len(payload))
 	}
 }
+
+type mockRemoteConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c *mockRemoteConn) RemoteAddr() net.Addr { return c.remote }
+
+func TestSOCKS5RejectsNonLoopbackUserPassAuth(t *testing.T) {
+	srv := &socks5Server{}
+	cases := []struct {
+		name    string
+		methods []byte
+	}{
+		{"userpass_only", []byte{socks5AuthUserPass}},
+		{"none_and_userpass", []byte{socks5AuthNone, socks5AuthUserPass}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clientSide, serverSide := net.Pipe()
+			defer clientSide.Close()
+			defer serverSide.Close()
+
+			wrapped := &mockRemoteConn{
+				Conn:   serverSide,
+				remote: &net.TCPAddr{IP: net.IPv4(203, 0, 113, 5), Port: 54321},
+			}
+			done := make(chan struct{})
+			var paced, ok bool
+			go func() {
+				defer close(done)
+				paced, ok = srv.negotiateAuth(wrapped)
+			}()
+
+			greeting := append([]byte{socks5Version, byte(len(tc.methods))}, tc.methods...)
+			if _, err := clientSide.Write(greeting); err != nil {
+				t.Fatalf("write greeting: %v", err)
+			}
+			var reply [2]byte
+			if _, err := io.ReadFull(clientSide, reply[:]); err != nil {
+				t.Fatalf("read reply: %v", err)
+			}
+			<-done
+			if ok || paced {
+				t.Fatalf("negotiateAuth(non-loopback) = (paced=%v, ok=%v), want (false, false)", paced, ok)
+			}
+			if reply != [2]byte{socks5Version, socks5AuthNoAccept} {
+				t.Fatalf("reply = %x, want %x", reply, [2]byte{socks5Version, socks5AuthNoAccept})
+			}
+		})
+	}
+}
+
+func TestDeletePurgesRawTCPAndUDPStreamsAndBlobs(t *testing.T) {
+	newStore := func(t *testing.T) (*Traffic, string, string) {
+		t.Helper()
+		tr, err := Open(t.TempDir(), "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = tr.Close() })
+
+		tcpData := bytes.Repeat([]byte("TCP-SECRET-"), 256)
+		udpData := bytes.Repeat([]byte("UDP-SECRET-"), 256)
+
+		tcpID, err := tr.RecordRawTCPStream(RawTCPCapture{
+			Host: "alpha.example.test", Port: 9001,
+			StartedAt: time.Now(), EndedAt: time.Now(),
+			C2SBytes: int64(len(tcpData)), C2SData: tcpData,
+		}, 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		udpID, err := tr.RecordRawUDPDatagram(RawUDPCapture{
+			AssociationID: "assoc-1", Host: "alpha.example.test", Port: 9002,
+			Direction: "c2s", Timestamp: time.Now(), Payload: udpData,
+		}, 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Second host that must survive host-scoped deletes.
+		if _, err := tr.RecordRawTCPStream(RawTCPCapture{
+			Host: "beta.example.test", Port: 9001,
+			StartedAt: time.Now(), EndedAt: time.Now(),
+			C2SBytes: 4, C2SData: []byte("keep"),
+		}, 32); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tr.RecordRawUDPDatagram(RawUDPCapture{
+			AssociationID: "assoc-2", Host: "beta.example.test", Port: 9002,
+			Direction: "c2s", Timestamp: time.Now(), Payload: []byte("keep"),
+		}, 32); err != nil {
+			t.Fatal(err)
+		}
+
+		tcpRow, err := tr.GetRawTCPStream(tcpID)
+		if err != nil || tcpRow == nil || tcpRow.C2SBlob == "" {
+			t.Fatalf("GetRawTCPStream: %+v, %v", tcpRow, err)
+		}
+		udpRow, err := tr.GetRawUDPDatagram(udpID)
+		if err != nil || udpRow == nil || udpRow.Blob == "" {
+			t.Fatalf("GetRawUDPDatagram: %+v, %v", udpRow, err)
+		}
+		return tr, tcpRow.C2SBlob, udpRow.Blob
+	}
+
+	assertBlobGone := func(t *testing.T, tr *Traffic, hash string) {
+		t.Helper()
+		p := filepath.Join(tr.dir, "_blobs", "sha256", hash[:2], hash+".bin")
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("blob %s still exists after delete: err=%v", hash, err)
+		}
+	}
+
+	t.Run("DeleteHost", func(t *testing.T) {
+		tr, tcpBlob, udpBlob := newStore(t)
+		if _, err := tr.DeleteHost("alpha.example.test"); err != nil {
+			t.Fatal(err)
+		}
+		tcps, _, err := tr.ListRawTCPStreams(RawTCPFilter{Limit: 10})
+		if err != nil || len(tcps) != 1 || tcps[0].Host != "beta.example.test" {
+			t.Fatalf("remaining TCP streams = %+v, err=%v", tcps, err)
+		}
+		udps, _, err := tr.ListRawUDPDatagrams(RawUDPFilter{Limit: 10})
+		if err != nil || len(udps) != 1 || udps[0].Host != "beta.example.test" {
+			t.Fatalf("remaining UDP datagrams = %+v, err=%v", udps, err)
+		}
+		assertBlobGone(t, tr, tcpBlob)
+		assertBlobGone(t, tr, udpBlob)
+	})
+
+	t.Run("DeleteHostsExact", func(t *testing.T) {
+		tr, tcpBlob, udpBlob := newStore(t)
+		if _, err := tr.DeleteHostsExact([]string{"alpha.example.test"}); err != nil {
+			t.Fatal(err)
+		}
+		tcps, _, err := tr.ListRawTCPStreams(RawTCPFilter{Limit: 10})
+		if err != nil || len(tcps) != 1 || tcps[0].Host != "beta.example.test" {
+			t.Fatalf("remaining TCP streams = %+v, err=%v", tcps, err)
+		}
+		udps, _, err := tr.ListRawUDPDatagrams(RawUDPFilter{Limit: 10})
+		if err != nil || len(udps) != 1 || udps[0].Host != "beta.example.test" {
+			t.Fatalf("remaining UDP datagrams = %+v, err=%v", udps, err)
+		}
+		assertBlobGone(t, tr, tcpBlob)
+		assertBlobGone(t, tr, udpBlob)
+	})
+
+	t.Run("DeleteAll", func(t *testing.T) {
+		tr, tcpBlob, udpBlob := newStore(t)
+		if _, _, err := tr.DeleteAll(); err != nil {
+			t.Fatal(err)
+		}
+		tcps, _, err := tr.ListRawTCPStreams(RawTCPFilter{Limit: 10})
+		if err != nil || len(tcps) != 0 {
+			t.Fatalf("remaining TCP streams = %+v, err=%v", tcps, err)
+		}
+		udps, _, err := tr.ListRawUDPDatagrams(RawUDPFilter{Limit: 10})
+		if err != nil || len(udps) != 0 {
+			t.Fatalf("remaining UDP datagrams = %+v, err=%v", udps, err)
+		}
+		assertBlobGone(t, tr, tcpBlob)
+		assertBlobGone(t, tr, udpBlob)
+	})
+}
+
+func TestRecordRawTCPAndUDPConcurrentWithGCBlobs(t *testing.T) {
+	tr, err := Open(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+
+	stopGC := make(chan struct{})
+	var gcWG sync.WaitGroup
+	gcWG.Add(1)
+	go func() {
+		defer gcWG.Done()
+		for {
+			select {
+			case <-stopGC:
+				return
+			default:
+				tr.wmu.Lock()
+				_ = tr.gcBlobs()
+				tr.wmu.Unlock()
+			}
+		}
+	}()
+
+	var tcpIDs, udpIDs []string
+	for i := 0; i < 20; i++ {
+		payload := bytes.Repeat([]byte("RAW-"+strconv.Itoa(i)+"-"), 64)
+		tid, err := tr.RecordRawTCPStream(RawTCPCapture{
+			Host: "race.example.test", Port: 9000 + i,
+			StartedAt: time.Now(), EndedAt: time.Now(),
+			C2SBytes: int64(len(payload)), C2SData: payload,
+		}, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tcpIDs = append(tcpIDs, tid)
+
+		uid, err := tr.RecordRawUDPDatagram(RawUDPCapture{
+			AssociationID: "race", Host: "race.example.test", Port: 9000 + i,
+			Direction: "c2s", Timestamp: time.Now(), Payload: append([]byte("U"), payload...),
+		}, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		udpIDs = append(udpIDs, uid)
+	}
+	close(stopGC)
+	gcWG.Wait()
+
+	for _, id := range tcpIDs {
+		s, err := tr.GetRawTCPStream(id)
+		if err != nil || s == nil || s.C2SBlob == "" {
+			t.Fatalf("GetRawTCPStream(%s) = %+v, %v", id, s, err)
+		}
+		p, err := tr.blobPath(s.C2SBlob)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("TCP blob %s was deleted by concurrent gcBlobs: %v", s.C2SBlob, err)
+		}
+	}
+	for _, id := range udpIDs {
+		d, err := tr.GetRawUDPDatagram(id)
+		if err != nil || d == nil || d.Blob == "" {
+			t.Fatalf("GetRawUDPDatagram(%s) = %+v, %v", id, d, err)
+		}
+		p, err := tr.blobPath(d.Blob)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("UDP blob %s was deleted by concurrent gcBlobs: %v", d.Blob, err)
+		}
+	}
+}

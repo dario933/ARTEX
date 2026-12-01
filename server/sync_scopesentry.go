@@ -136,6 +136,10 @@ func (s *Server) syncSSDatasource(w http.ResponseWriter, r *http.Request) {
 	if m == nil {
 		m = &db.MCPServer{Name: scopeSentryMCPName, Transport: "http", Env: json.RawMessage(`{"X-API-Key":""}`)}
 	}
+	if scopeSentryURLChangeBlocked(body.URL, body.APIKey, m) {
+		writeErr(w, 400, "re-enter api_key when changing the ScopeSentry URL; stored secrets are not sent to a new destination")
+		return
+	}
 	if body.URL != "" {
 		m.URL = body.URL
 	}
@@ -159,6 +163,16 @@ func (s *Server) syncSSDatasource(w http.ResponseWriter, r *http.Request) {
 		cancel()
 	}
 	writeJSON(w, 200, map[string]any{"id": id, "enabled": m.Enabled})
+}
+
+// scopeSentryURLChangeBlocked reports whether changing the ScopeSentry URL
+// without supplying a new api_key would send a previously stored X-API-Key to a
+// different destination.
+func scopeSentryURLChangeBlocked(newURL, newAPIKey string, existing *db.MCPServer) bool {
+	if existing == nil || newURL == "" || newAPIKey != "" {
+		return false
+	}
+	return newURL != strings.TrimSpace(existing.URL) && envHasValue(existing.Env)
 }
 
 // ---------- GET /api/sync/scopesentry/projects ----------

@@ -846,6 +846,9 @@ func (t *Traffic) loadFullExchange(id, legacyPath string) (reqHead string, reqBo
 	err = t.db.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob
 FROM exchange_bodies WHERE id=?`, id).Scan(&reqHead, &reqBody, &reqBlob, &respHead, &respBody, &respBlob)
 	if errors.Is(err, sql.ErrNoRows) && strings.TrimSpace(legacyPath) != "" {
+		if !filepath.IsLocal(legacyPath) {
+			return "", nil, "", nil, fmt.Errorf("invalid legacy exchange path %q", legacyPath)
+		}
 		rb, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "request.http"))
 		if readErr != nil && !os.IsNotExist(readErr) {
 			return "", nil, "", nil, readErr

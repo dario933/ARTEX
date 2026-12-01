@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -240,7 +241,7 @@ func (d Database) buildDSN() string {
 	}
 	u := url.URL{
 		Scheme: "postgres",
-		Host:   host + ":" + strconv.Itoa(port),
+		Host:   net.JoinHostPort(host, strconv.Itoa(port)),
 		Path:   "/" + d.DBName,
 	}
 	if d.User != "" {
@@ -255,8 +256,8 @@ func (d Database) buildDSN() string {
 }
 
 // libpqPassword matches a libpq keyword DSN password field, including quoted
-// values. pgx accepts this form as well as the URL form.
-var libpqPassword = regexp.MustCompile(`(?i)\b(password)\s*=\s*(?:'[^']*'|"[^"]*"|\S*)`)
+// values with escaped quotes. pgx accepts this form as well as the URL form.
+var libpqPassword = regexp.MustCompile(`(?i)\b(password)\s*=\s*(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\S*)`)
 
 // Redact is a log-safe view of a PostgreSQL DSN. It masks URL userinfo
 // passwords, `?password=` query values, and libpq `password=` keywords.

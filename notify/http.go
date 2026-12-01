@@ -133,8 +133,13 @@ var httpClient = &http.Client{
 		if len(via) >= 5 {
 			return errors.New("too many redirects")
 		}
-		if len(via) > 0 && req.URL.Host != via[0].URL.Host {
-			return fmt.Errorf("refusing cross-host redirect (%s → %s)", via[0].URL.Host, req.URL.Host)
+		if len(via) > 0 {
+			if req.URL.Host != via[0].URL.Host {
+				return fmt.Errorf("refusing cross-host redirect (%s → %s)", via[0].URL.Host, req.URL.Host)
+			}
+			if strings.EqualFold(via[0].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("refusing scheme downgrade redirect (%s → %s)", via[0].URL.Scheme, req.URL.Scheme)
+			}
 		}
 		return nil
 	},

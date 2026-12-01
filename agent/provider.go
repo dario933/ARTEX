@@ -499,15 +499,21 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// session id (norma stashes it on the context via transcript.WithSessionID).
 	// Stable across a session's turns and distinct across sessions — exactly what
 	// a session-keyed prompt cache wants. Skipped when no session id is present.
+	var sid string
 	if t.sessionHeaderKey != "" {
-		if sid := transcript.SessionIDFrom(req.Context()); sid != "" {
+		sid = transcript.SessionIDFrom(req.Context())
+	}
+	// Clone before mutating headers to uphold the http.RoundTripper contract.
+	if sid != "" || t.userAgent != "" {
+		req = req.Clone(req.Context())
+		if sid != "" {
 			req.Header.Set(t.sessionHeaderKey, sid)
 		}
-	}
-	// Custom User-Agent: override only when configured, so an empty value keeps the
-	// underlying transport's default UA exactly as before.
-	if t.userAgent != "" {
-		req.Header.Set("User-Agent", t.userAgent)
+		// Custom User-Agent: override only when configured, so an empty value keeps the
+		// underlying transport's default UA exactly as before.
+		if t.userAgent != "" {
+			req.Header.Set("User-Agent", t.userAgent)
+		}
 	}
 	// When LLM recording is on, the Recorder puts a Capture on the context so the
 	// raw wire bodies can be persisted. This is the only layer that still sees
@@ -528,7 +534,8 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if resp.StatusCode != http.StatusTooManyRequests {
 		return resp, nil
 	}
-	body, readErr := io.ReadAll(resp.Body)
+	const maxQuota429BodyBytes = 64 << 10
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxQuota429BodyBytes))
 	_ = resp.Body.Close()
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 	resp.ContentLength = int64(len(body))

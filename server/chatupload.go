@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -75,28 +78,41 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid id")
 		return
 	}
-	base := filepath.Join(s.m.dir, sub, id) // the directory uploads/ goes in
+	var baseSegs []string
 	if taskScoped {
 		t := s.m.ResolveTask(id)
 		if t == nil {
 			writeErr(w, 404, "task not found")
 			return
 		}
-		if !s.engine.beginTaskOperation(id) {
+		if !s.engine.beginTaskOperation(t.ID) {
 			writeErr(w, http.StatusConflict, "Task is being deleted; cannot upload attachments")
 			return
 		}
-		defer s.engine.decInflight(id)
+		defer s.engine.decInflight(t.ID)
 		taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-		base = agent.EnsureRunDir(s.m.dir, taskID, 0)
+		baseSegs = []string{"tasks", strconv.FormatInt(taskID, 10), "main"}
+		if err := checkNoSymlinkPrefix(s.m.dir, baseSegs...); err != nil {
+			writeErr(w, 500, "failed to create directory: "+err.Error())
+			return
+		}
+		agent.EnsureRunDir(s.m.dir, taskID, 0)
 	} else if sub == "sessions" {
-		base = agent.EnsureSessionDir(s.m.dir, id)
+		baseSegs = []string{"sessions", id}
+		if err := checkNoSymlinkPrefix(s.m.dir, baseSegs...); err != nil {
+			writeErr(w, 500, "failed to create directory: "+err.Error())
+			return
+		}
+		agent.EnsureSessionDir(s.m.dir, id)
+	} else {
+		baseSegs = []string{sub, id}
 	}
-	dir := filepath.Join(base, "uploads")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	uploadsRoot, dir, err := openConfinedChatUploadsDir(s.m.dir, append(baseSegs, "uploads")...)
+	if err != nil {
 		writeErr(w, 500, "failed to create directory: "+err.Error())
 		return
 	}
+	defer uploadsRoot.Close()
 	r.Body = http.MaxBytesReader(w, r.Body, maxChatUpload+chatUploadMultipartOverhead)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		var sizeErr *http.MaxBytesError
@@ -127,19 +143,142 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
 			continue
 		}
-		dest, err := uniqueUploadPath(dir, name)
+		savedName, err := saveUploadInRoot(uploadsRoot, name, hdr)
 		if err != nil {
 			writeErr(w, 500, "Save failed: "+err.Error())
 			return
 		}
-		if err := saveUpload(hdr, dest); err != nil {
-			writeErr(w, 500, "Save failed: "+err.Error())
-			return
-		}
-		base := filepath.Base(dest)
-		out = append(out, chatAttachment{Name: base, Path: "uploads/" + base, Size: hdr.Size, Abs: dest})
+		dest := filepath.Join(dir, savedName)
+		out = append(out, chatAttachment{Name: savedName, Path: "uploads/" + savedName, Size: hdr.Size, Abs: dest})
 	}
 	writeJSON(w, 200, map[string]any{"attachments": out})
+}
+
+// checkNoSymlinkPrefix walks existing path components below rootDir using
+// os.OpenRoot and refuses any component that is a symlink or non-directory.
+// Missing components stop the check cleanly so the caller can create them.
+func checkNoSymlinkPrefix(rootDir string, segs ...string) error {
+	cur, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cur != nil {
+			_ = cur.Close()
+		}
+	}()
+	for _, seg := range segs {
+		lfi, err := cur.Lstat(seg)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir() {
+			return fmt.Errorf("upload path component %q is not a directory", seg)
+		}
+		next, err := cur.OpenRoot(seg)
+		if err != nil {
+			return err
+		}
+		sfi, err := next.Stat(".")
+		if err != nil || !os.SameFile(lfi, sfi) {
+			_ = next.Close()
+			return fmt.Errorf("upload path component %q changed while opening", seg)
+		}
+		_ = cur.Close()
+		cur = next
+	}
+	return nil
+}
+
+// openConfinedChatUploadsDir creates and opens each directory component under
+// rootDir step-by-step via os.OpenRoot, verifying via Lstat + SameFile that no
+// component is a symlink. Callers write files through the returned *os.Root so
+// writes stay pinned to the opened uploads directory descriptor.
+func openConfinedChatUploadsDir(rootDir string, segs ...string) (*os.Root, string, error) {
+	cur, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return nil, "", err
+	}
+	parts := make([]string, 0, len(segs)+1)
+	parts = append(parts, rootDir)
+	for _, seg := range segs {
+		if err := cur.Mkdir(seg, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+			_ = cur.Close()
+			return nil, "", err
+		}
+		lfi, err := cur.Lstat(seg)
+		if err != nil {
+			_ = cur.Close()
+			return nil, "", err
+		}
+		if lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir() {
+			_ = cur.Close()
+			return nil, "", fmt.Errorf("upload path component %q is not a directory", seg)
+		}
+		next, err := cur.OpenRoot(seg)
+		if err != nil {
+			_ = cur.Close()
+			return nil, "", err
+		}
+		sfi, err := next.Stat(".")
+		if err != nil || !os.SameFile(lfi, sfi) {
+			_ = next.Close()
+			_ = cur.Close()
+			return nil, "", fmt.Errorf("upload path component %q changed while opening", seg)
+		}
+		_ = cur.Close()
+		cur = next
+		parts = append(parts, seg)
+	}
+	return cur, filepath.Join(parts...), nil
+}
+
+// saveUploadInRoot atomically creates a uniquely named file directly inside
+// root using O_CREATE|O_EXCL so existing files and symlinks (including dangling
+// ones) are never clobbered or followed.
+func saveUploadInRoot(root *os.Root, name string, hdr *multipart.FileHeader) (string, error) {
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	var (
+		chosen string
+		dst    *os.File
+	)
+	for i := 0; i <= maxUploadNameTries; i++ {
+		cand := name
+		if i > 0 {
+			cand = fmt.Sprintf("%s-%d%s", stem, i, ext)
+		}
+		f, err := root.OpenFile(cand, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err == nil {
+			chosen = cand
+			dst = f
+			break
+		}
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		return "", err
+	}
+	if dst == nil {
+		return "", fmt.Errorf("no free name for upload %q", name)
+	}
+	src, err := hdr.Open()
+	if err != nil {
+		_ = dst.Close()
+		_ = root.Remove(chosen)
+		return "", err
+	}
+	_, copyErr := io.Copy(dst, src)
+	closeSrcErr := src.Close()
+	closeDstErr := dst.Close()
+	if err := errors.Join(copyErr, closeSrcErr, closeDstErr); err != nil {
+		_ = root.Remove(chosen)
+		return "", err
+	}
+	return chosen, nil
 }
 
 // uniqueUploadPath returns dir/name, or dir/name-1, dir/name-2… when it already exists,

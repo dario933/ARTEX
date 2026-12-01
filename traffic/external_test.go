@@ -67,6 +67,11 @@ func TestRecordExternalRejectsBadInput(t *testing.T) {
 	cases := []ExternalExchange{
 		{Method: "GET", URL: "not a url"},
 		{Method: "GET", URL: ""},
+		{Method: "GET", URL: "javascript://example.com/%0aalert(1)"},
+		{Method: "GET", URL: "file:///etc/passwd"},
+		{Method: "GET", URL: "ftp://files.example.com/a"},
+		{Method: "GET", URL: "https://api.example.com/", Status: -1},
+		{Method: "GET", URL: "https://api.example.com/", Status: 1000},
 		{Method: "", URL: "https://api.example.com/"},
 		{Method: "GET\r\nX-Injected: 1", URL: "https://api.example.com/"},
 		{Method: "GET", URL: "https://api.example.com/", RequestHeaders: map[string]string{"X-Bad\nName": "1"}},
@@ -81,5 +86,34 @@ func TestRecordExternalRejectsBadInput(t *testing.T) {
 	}
 	if n, _ := tr.Count(); n != 0 {
 		t.Fatalf("rejected exchanges were stored: count=%d", n)
+	}
+}
+
+func TestRecordExternalStripsUserinfoAndMatchesCaseInsensitiveContentType(t *testing.T) {
+	tr, _ := openTraffic(t)
+	err := tr.RecordExternal(ExternalExchange{
+		Method:          "POST",
+		URL:             "https://alice:supersecret@api.example.com/v1/profile?x=1",
+		Status:          201,
+		RequestHeaders:  map[string]string{"Content-Type": "application/json"},
+		RequestBody:     `{"ok":true}`,
+		ResponseHeaders: map[string]string{"CONTENT-TYPE": "application/vnd.api+json"},
+		ResponseBody:    `{"id":1}`,
+	})
+	if err != nil {
+		t.Fatalf("RecordExternal: %v", err)
+	}
+	var storedURL, storedCT string
+	if err := tr.DB().QueryRow(`SELECT url, content_type FROM exchanges LIMIT 1`).Scan(&storedURL, &storedCT); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(storedURL, "alice") || strings.Contains(storedURL, "supersecret") {
+		t.Fatalf("stored URL leaked userinfo: %q", storedURL)
+	}
+	if storedURL != "https://api.example.com/v1/profile?x=1" {
+		t.Fatalf("stored URL = %q", storedURL)
+	}
+	if storedCT != "application/vnd.api+json" {
+		t.Fatalf("stored content_type = %q, want %q", storedCT, "application/vnd.api+json")
 	}
 }

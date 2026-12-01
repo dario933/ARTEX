@@ -277,3 +277,108 @@ func TestUserAgentAndEnv(t *testing.T) {
 		}
 	}
 }
+
+func TestCacheKeyIncludesRequestHost(t *testing.T) {
+	g := New(open)
+	s := newServer(t, 0, func(_ int64, w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "host="+r.Host)
+	})
+	client := &http.Client{Transport: g.Transport("vhost", nil)}
+	for _, host := range []string{"alpha.example.test", "beta.example.test", "alpha.example.test"} {
+		req, _ := http.NewRequestWithContext(task("t-vhost"), "GET", s.URL+"/item", nil)
+		req.Host = host
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("Host=%s: %v", host, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if string(body) != "host="+host {
+			t.Fatalf("Host=%s: body=%q, want %q", host, body, "host="+host)
+		}
+	}
+	if s.hits.Load() != 2 {
+		t.Fatalf("hits = %d, want 2 (distinct req.Host must not share cache)", s.hits.Load())
+	}
+}
+
+func TestSharedResponseClonesTrailer(t *testing.T) {
+	g := New(open)
+	base := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"X-Hdr": {"orig"}},
+			Trailer:    http.Header{"X-Trailer": {"orig"}},
+			Body:       io.NopCloser(strings.NewReader("ok")),
+			Request:    req,
+		}, nil
+	})
+	tr := g.Transport("trailer", base)
+	req1, _ := http.NewRequestWithContext(task("t-trailer"), "GET", "https://example.test/t", nil)
+	resp1, err := tr.RoundTrip(req1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp1.Trailer.Set("X-Trailer", "mutated")
+	resp1.Body.Close()
+
+	req2, _ := http.NewRequestWithContext(task("t-trailer"), "GET", "https://example.test/t", nil)
+	resp2, err := tr.RoundTrip(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	if got := resp2.Trailer.Get("X-Trailer"); got != "orig" {
+		t.Fatalf("cached Trailer mutated across callers: got %q, want %q", got, "orig")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestShareLeaderPanicUnblocksFollower(t *testing.T) {
+	g := New(open)
+	entered := make(chan struct{})
+	releaseLeader := make(chan struct{})
+	leaderDone := make(chan any, 1)
+
+	go func() {
+		defer func() { leaderDone <- recover() }()
+		_, _ = g.share(context.Background(), "example.test", "panic-key", func() (any, time.Duration, error) {
+			close(entered)
+			<-releaseLeader
+			panic("boom")
+		})
+	}()
+
+	<-entered
+
+	followerRes := make(chan any, 1)
+	go func() {
+		v, err := g.share(context.Background(), "example.test", "panic-key", func() (any, time.Duration, error) {
+			return "recovered-by-follower", 0, nil
+		})
+		if err != nil {
+			followerRes <- err
+			return
+		}
+		followerRes <- v
+	}()
+
+	// Give follower a moment to attach to the in-flight entry before leader panics.
+	time.Sleep(20 * time.Millisecond)
+	close(releaseLeader)
+
+	if p := <-leaderDone; p != "boom" {
+		t.Fatalf("leader panic = %v, want %q", p, "boom")
+	}
+	select {
+	case got := <-followerRes:
+		if got != "recovered-by-follower" {
+			t.Fatalf("follower got %v, want %q", got, "recovered-by-follower")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("follower deadlocked after leader panicked")
+	}
+}

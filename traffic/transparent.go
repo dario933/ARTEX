@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/egress"
+	"github.com/Autumn-27/artex/intercept"
 )
 
 // Opt-in environment flags for the Linux transparent TCP inbound listener (P4.1b).
@@ -127,8 +128,7 @@ func (c TransparentTCPConfig) withDefaults() TransparentTCPConfig {
 		c.PaceTimeout = DefaultSOCKS5PaceTimeout
 	}
 	if c.DialContext == nil {
-		var d net.Dialer
-		c.DialContext = d.DialContext
+		c.DialContext = intercept.PinnedDialer("transparent", false)
 	}
 	if c.origDst == nil {
 		c.origDst = originalDstIPv4
@@ -178,9 +178,29 @@ func isSelfRedirect(origIP net.IP, origPort int, localAddr net.Addr) bool {
 		return false
 	}
 	if localTCP.IP == nil || localTCP.IP.IsUnspecified() {
-		return true
+		return origIP.IsLoopback() || isLocalInterfaceIP(origIP)
 	}
 	return origIP.Equal(localTCP.IP)
+}
+
+func isLocalInterfaceIP(ip net.IP) bool {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		var ifaceIP net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ifaceIP = v.IP
+		case *net.IPAddr:
+			ifaceIP = v.IP
+		}
+		if ifaceIP != nil && ifaceIP.Equal(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 type transparentServer struct {
@@ -227,9 +247,13 @@ func (t *Traffic) StartTransparentTCP(cfg TransparentTCPConfig) (string, error) 
 
 	t.transparentMu.Lock()
 	if t.transparent != nil {
+		existing := ""
+		if t.transparent.ln != nil {
+			existing = t.transparent.ln.Addr().String()
+		}
 		t.transparentMu.Unlock()
 		_ = ln.Close()
-		return "", fmt.Errorf("transparent TCP listener already running on %s", t.transparent.ln.Addr().String())
+		return "", fmt.Errorf("transparent TCP listener already running on %s", existing)
 	}
 	t.transparent = srv
 	t.transparentMu.Unlock()

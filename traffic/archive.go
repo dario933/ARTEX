@@ -87,6 +87,9 @@ FROM exchanges WHERE host IN (`+strings.Join(placeholders, ",")+`) ORDER BY ts,i
 		err := t.db.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob
 FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &reqBlob, &item.RespHead, &item.RespBody, &respBlob)
 		if errors.Is(err, sql.ErrNoRows) && strings.TrimSpace(legacyPath) != "" {
+			if !filepath.IsLocal(legacyPath) {
+				return 0, fmt.Errorf("invalid legacy exchange path %q", legacyPath)
+			}
 			req, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "request.http"))
 			if readErr != nil && !os.IsNotExist(readErr) {
 				return 0, readErr
@@ -190,12 +193,16 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 		if hex.EncodeToString(sum[:]) != hash {
 			return 0, fmt.Errorf("traffic blob checksum mismatch: %s", hash)
 		}
-		destination := filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash+".bin")
+		blobDir := filepath.Join(t.dir, "_blobs", "sha256", hash[:2])
+		destination := filepath.Join(blobDir, hash+".bin")
 		if _, err := os.Stat(destination); os.IsNotExist(err) {
-			if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
+			if err := os.MkdirAll(blobDir, 0o700); err != nil {
 				return 0, err
 			}
-			if err := os.WriteFile(destination, data, 0o644); err != nil {
+			if err := os.Chmod(blobDir, 0o700); err != nil {
+				return 0, err
+			}
+			if err := writeBlobAtomic(blobDir, destination, hash, data); err != nil {
 				return 0, err
 			}
 		}

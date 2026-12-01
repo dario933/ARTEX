@@ -193,12 +193,19 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 		var (
 			textBuf     strings.Builder
 			thinkingBuf strings.Builder
+			hasText     bool
+			hasThinking bool
 			toolCalls   int
 			usage       llm.Usage
 			stopReason  string
 			streamErr   error
 			complete    bool // message_stop was seen
+			buffered    []llm.StreamEvent
 		)
+		isEmpty := func() bool {
+			return !hasText && !hasThinking && toolCalls == 0 &&
+				stopReason == "" && usage == (llm.Usage{})
+		}
 
 		finished := false
 		finish := func(err error) {
@@ -223,6 +230,20 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 		}
 		defer func() { finish(ctx.Err()) }()
 
+		stopEarly := func() {
+			// The consumer stopped early. Decide the status here from what
+			// is known, not later in the deferred finish: the call only
+			// counts as "ok" if message_stop arrived and ctx is live.
+			switch {
+			case ctx.Err() != nil:
+				finish(ctx.Err())
+			case !complete:
+				finish(errStreamAbandoned)
+			default:
+				finish(nil)
+			}
+		}
+
 		for ev, err := range r.inner.Stream(ctx, req) {
 			if err != nil {
 				streamErr = err
@@ -232,7 +253,8 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				}
 				return
 			}
-			// Always track usage (cheap); accumulate text/thinking only for bodies.
+			// Always track usage and non-empty text/thinking flags (cheap);
+			// accumulate full text/thinking buffers only for body recording.
 			// message_start carries the input side (input + cache) and is added.
 			// Since Norma v0.4.7 message_delta also echoes that input side next to the
 			// output, so it is folded with llm.Usage.MergeEcho (max on echoed fields,
@@ -240,14 +262,24 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 			// cache twice. An output-only delta folds the same either way.
 			switch ev.Type {
 			case llm.SETextDelta:
-				if recordBodies {
-					textBuf.WriteString(ev.Text)
+				if ev.Text != "" {
+					hasText = true
+					if recordBodies {
+						textBuf.WriteString(ev.Text)
+					}
 				}
 			case llm.SEToolUseStart:
 				toolCalls++
 			case llm.SEThinkingDelta:
-				if recordBodies {
-					thinkingBuf.WriteString(ev.Text)
+				if ev.Text != "" {
+					hasThinking = true
+					if recordBodies {
+						thinkingBuf.WriteString(ev.Text)
+					}
+				}
+			case llm.SERedactedThinking:
+				if ev.Text != "" {
+					hasThinking = true
 				}
 			case llm.SEMessageStart:
 				usage.Add(ev.Usage)
@@ -259,18 +291,26 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 			case llm.SEMessageStop:
 				complete = true
 			}
-			if !yield(ev, err) {
-				// The consumer stopped early. Decide the status here from what
-				// is known, not later in the deferred finish: the call only
-				// counts as "ok" if message_stop arrived and ctx is live.
-				switch {
-				case ctx.Err() != nil:
-					finish(ctx.Err())
-				case !complete:
-					finish(errStreamAbandoned)
-				default:
-					finish(nil)
+			// Buffer empty framing events (e.g. zero-usage SEMessageStart,
+			// empty SEMessageDelta, SEMessageStop) while no observable output
+			// has been seen yet. If the stream ends empty, we drop them and
+			// yield only the diagnosed error so downstream llmpool/task_llm
+			// see !emitted/!committed and can fail over and record health cleanly.
+			if isEmpty() {
+				buffered = append(buffered, ev)
+				continue
+			}
+			if len(buffered) > 0 {
+				for _, bev := range buffered {
+					if !yield(bev, nil) {
+						stopEarly()
+						return
+					}
 				}
+				buffered = nil
+			}
+			if !yield(ev, err) {
+				stopEarly()
 				return
 			}
 		}
@@ -278,22 +318,27 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 		// Stream completed normally — but "normal" only means no transport
 		// error. A provider (or gateway) can return 200 OK and still produce
 		// nothing: an SSE data: frame carrying choices:[] plus an embedded
-		// error object is parsed by norma as zero events, so the stream ends
-		// as a clean empty completion and the turn would close as
-		// ReasonCompleted with an empty "(no text summary; terminal state
-		// completed…)" — and be logged as a 0-token ok row. Surface the real
-		// error instead, so the harness ends the turn as model_error and the
-		// ledger records status=error.
-		empty := textBuf.Len() == 0 && thinkingBuf.Len() == 0 && toolCalls == 0 &&
-			stopReason == "" && usage == (llm.Usage{})
-		if empty {
+		// error object is parsed by norma as zero events (or trailing empty
+		// message_delta/message_stop), so the stream ends as a clean empty
+		// completion and the turn would close as ReasonCompleted with an empty
+		// "(no text summary; terminal state completed…)" — and be logged as a
+		// 0-token ok row. Surface the real error instead, so the harness ends
+		// the turn as model_error and the ledger records status=error.
+		if isEmpty() {
 			if derr := diagnoseEmptyCompletion(ctx, capt); derr != nil {
 				// finish records this call as status=error with the recovered
-				// message before the error is yielded on.
+				// message before the error is yielded on. Any buffered empty
+				// framing events are dropped so downstream sees !emitted.
 				finish(derr)
 				if !yield(llm.StreamEvent{}, derr) {
 					return
 				}
+				return
+			}
+		}
+		for _, bev := range buffered {
+			if !yield(bev, nil) {
+				stopEarly()
 				return
 			}
 		}
@@ -397,6 +442,9 @@ func (r *Recorder) recordUsage(ctx context.Context, taskID string, expID int64, 
 // Keeping the write inside the owning task operation means task deletion can
 // drain calls and then remove records without a late async insert recreating one.
 func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, reqBody string, capt *Capture, start time.Time, text, thinking string, usage llm.Usage, stopReason string, streamErr error) {
+	if r.pg == nil {
+		return
+	}
 	latency := int(time.Since(start).Milliseconds())
 	status := "ok"
 	errMsg := ""

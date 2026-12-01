@@ -34,6 +34,11 @@ func (t *Traffic) RecordExternal(e ExternalExchange) error {
 	if err != nil || u.Host == "" {
 		return fmt.Errorf("invalid url %q", e.URL)
 	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("unsupported url scheme %q", u.Scheme)
+	}
+	u.User = nil
 	method := strings.ToUpper(strings.TrimSpace(e.Method))
 	if method == "" {
 		return fmt.Errorf("empty method for %q", e.URL)
@@ -47,6 +52,9 @@ func (t *Traffic) RecordExternal(e ExternalExchange) error {
 	if err := validateExternalHeaders(e.ResponseHeaders); err != nil {
 		return err
 	}
+	if e.Status < 0 || e.Status > 999 {
+		return fmt.Errorf("invalid status %d", e.Status)
+	}
 	status := e.Status
 	if status == 0 {
 		status = 200
@@ -55,13 +63,14 @@ func (t *Traffic) RecordExternal(e ExternalExchange) error {
 	host := u.Hostname()
 	reqHead := fmt.Sprintf("%s %s %s\n%s", method, u.RequestURI(), "HTTP/1.1", headerLines(toHeaderMap(e.RequestHeaders)))
 	respHead := fmt.Sprintf("HTTP %d\n%s", status, headerLines(toHeaderMap(e.ResponseHeaders)))
-	respCT := e.ResponseHeaders["content-type"]
+	reqCT := headerValueCI(e.RequestHeaders, "content-type")
+	respCT := headerValueCI(e.ResponseHeaders, "content-type")
 
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 
 	// Bodies are spilled before the transaction opens, matching record().
-	reqB := t.spill([]byte(e.RequestBody), e.RequestHeaders["content-type"])
+	reqB := t.spill([]byte(e.RequestBody), reqCT)
 	respB := t.spill([]byte(e.ResponseBody), respCT)
 
 	n := t.seq.Add(1)
@@ -147,4 +156,13 @@ func toHeaderMap(flat map[string]string) map[string][]string {
 		m[k] = []string{v}
 	}
 	return m
+}
+
+func headerValueCI(h map[string]string, name string) string {
+	for k, v := range h {
+		if strings.EqualFold(k, name) {
+			return v
+		}
+	}
+	return ""
 }

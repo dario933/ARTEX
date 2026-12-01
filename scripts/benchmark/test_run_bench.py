@@ -66,6 +66,7 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(scores["gate_totals_over_detected"], {
             "component": 1, "class": 1, "keywords": 1, "proof": 0,
         })
+        self.assertEqual(scores["mean_gate_score_of_5"], 4.0)
         self.assertEqual(scores["discovery_candidates"], [{"id": 2, "name": "candidate"}])
 
     def test_code_fenced_json_still_works(self):
@@ -167,7 +168,10 @@ class JudgeTests(unittest.TestCase):
                 run_bench.write_report(out, "fixture", self.args, {"id": 1}, "done",
                                        self.findings, result, scores)
                 self.assertEqual(json.loads((out / "results.json").read_text())["verdicts"], result)
-                self.assertIn("| GT-A | True |", (out / "report.md").read_text())
+                report_md = (out / "report.md").read_text()
+                self.assertIn("mean gate score of 5:", report_md)
+                self.assertIn("| gt | detected | matched | gates (C/Cl/K/P) | reason |", report_md)
+                self.assertIn("| GT-A | True |", report_md)
 
     def test_invalid_responses_can_recover_within_existing_retry_budget(self):
         self.llm.side_effect = [
@@ -259,6 +263,28 @@ class JudgeTests(unittest.TestCase):
                         run_bench.main()
                 write_report.assert_not_called()
                 self.assertEqual(self.llm.call_count, 3)
+
+    def test_rewrite_target_host_preserves_scheme_port_and_path(self):
+        self.assertEqual(
+            run_bench.rewrite_target_host("http://127.0.0.1:13100", "127.0.0.1"),
+            "http://127.0.0.1:13100",
+        )
+        self.assertEqual(
+            run_bench.rewrite_target_host("http://127.0.0.1:13100", "172.17.0.1"),
+            "http://172.17.0.1:13100",
+        )
+        self.assertEqual(
+            run_bench.rewrite_target_host("https://127.0.0.1/app?k=v", "172.17.0.1"),
+            "https://172.17.0.1/app?k=v",
+        )
+        self.assertEqual(
+            run_bench.rewrite_target_host("https://127.0.0.1:8443/sub/path", "host.docker.internal"),
+            "https://host.docker.internal:8443/sub/path",
+        )
+        self.assertEqual(
+            run_bench.rewrite_target_host("http://127.0.0.1/path", "::1"),
+            "http://[::1]/path",
+        )
 
 
 if __name__ == "__main__":

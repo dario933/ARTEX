@@ -18,7 +18,7 @@ A Kubernetes finding is a *path*, not a fact: service account → role binding �
 
 ### 1. Establish identity and blast radius
 
-- [ ] `kubectl auth can-i --list` (or `auth can-i --all --subresource=...` for the full matrix): the complete set of allowed verbs. This is the baseline; every later finding is measured against it.
+- [ ] `kubectl auth can-i --list` (or `kubectl auth can-i --list -A` across all namespaces, and `kubectl auth can-i <verb> <resource> --subresource=<subresource>` for specific subresources): the complete set of allowed verbs. This is the baseline; every later finding is measured against it.
 - [ ] In-cluster: `curl -sk -H "Authorization: Bearer $(cat /var/run/secrets/kubernetes.io/serviceaccount/token)" https://kubernetes.default/api/v1/...` — the same questions the agent could ask with the pod's own service account.
 - [ ] `whoami`-equivalent: which SA, which namespace; is a token-requestable SA (can request a new token for a *different* SA)?
 

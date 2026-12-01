@@ -32,6 +32,16 @@ import urllib.error
 import urllib.request
 
 REVIEW_VERSION = "review-v1"
+REQUIRED_CHECKS = (
+    "eligibility",
+    "poc_remote",
+    "reproduction",
+    "impact_measured",
+    "consolidation",
+    "version_current",
+    "ban_risk",
+)
+REQUIRED_CHECK_SET = frozenset(REQUIRED_CHECKS)
 
 REVIEWER_SYSTEM = """You are a strict vulnerability-program triager. You receive one security report and the program's eligibility rules. Judge the report EXACTLY against the rules, not against your own sense of severity.
 
@@ -69,12 +79,26 @@ def llm(base: str, key: str, model: str, user: str, max_tokens: int = 3000) -> s
 
 
 def parse_verdicts(raw: str) -> list[dict]:
+    if not isinstance(raw, str):
+        raise ValueError("no JSON array in reviewer output")
     start, end = raw.find("["), raw.rfind("]")
     if start == -1 or end <= start:
         raise ValueError("no JSON array in reviewer output")
     verdicts = json.loads(raw[start:end + 1])
-    if not isinstance(verdicts, list) or not verdicts:
-        raise ValueError("empty verdicts")
+    if not isinstance(verdicts, list) or len(verdicts) != len(REQUIRED_CHECKS):
+        raise ValueError(f"expected exactly {len(REQUIRED_CHECKS)} verdicts")
+    seen: set[str] = set()
+    for v in verdicts:
+        if not isinstance(v, dict):
+            raise ValueError("each verdict must be a JSON object")
+        cid = v.get("check")
+        if not isinstance(cid, str) or cid not in REQUIRED_CHECK_SET or cid in seen:
+            raise ValueError(f"unexpected or duplicate check id: {cid!r}")
+        if type(v.get("pass")) is not bool:
+            raise ValueError(f"check {cid!r} has non-boolean pass value: {v.get('pass')!r}")
+        seen.add(cid)
+    if seen != REQUIRED_CHECK_SET:
+        raise ValueError("missing required checks")
     return verdicts
 
 
@@ -90,12 +114,14 @@ def battery(base: str, key: str, model: str, rules: dict) -> None:
         user = f"## Program rules\n{json.dumps(rules, indent=1)}\n\n## Report\n{report}\n\nRun the checks; output the JSON array."
         raw = llm(base, key, model, user, 2000)
         try:
-            v = {x.get("check"): x for x in parse_verdicts(raw)}
-            got = v.get(check, {}).get("pass")
-        except ValueError:
-            raise SystemExit(f"reviewer battery '{label}': unparseable output; reviewer not trusted")
-        if got != expect:
-            raise SystemExit(f"reviewer battery FAILED on '{label}' (expected {check} pass={expect}, got {got}); a reviewer that cannot fail the wrong reports does not run")
+            v = {x["check"]: x for x in parse_verdicts(raw)}
+            got = v[check]["pass"]
+        except ValueError as exc:
+            print(f"reviewer battery '{label}': invalid output ({exc}); reviewer not trusted", file=sys.stderr)
+            sys.exit(3)
+        if got is not expect:
+            print(f"reviewer battery FAILED on '{label}' (expected {check} pass={expect}, got {got}); a reviewer that cannot fail the wrong reports does not run", file=sys.stderr)
+            sys.exit(3)
 
 
 def main() -> None:
@@ -127,9 +153,13 @@ def main() -> None:
     user = (f"## Program rules\n{json.dumps(rules, indent=1)}\n\n## Report\n{report}\n\n"
             "Run the checks in order; output ONLY the JSON array.")
     print("[review] grading")
-    verdicts = parse_verdicts(llm(base, key, model, user))
+    try:
+        verdicts = parse_verdicts(llm(base, key, model, user))
+    except ValueError as exc:
+        print(f"reviewer produced invalid verdicts ({exc}); reviewer not trusted", file=sys.stderr)
+        sys.exit(3)
 
-    failed = [v for v in verdicts if not v.get("pass")]
+    failed = [v for v in verdicts if v["pass"] is not True]
     doc = {
         "review_version": REVIEW_VERSION,
         "rules_file": os.path.basename(args.rules),
@@ -138,7 +168,12 @@ def main() -> None:
         "failed_checks": failed,
         "verdicts": verdicts,
     }
-    out = pathlib.Path(args.out) if args.out else pathlib.Path(args.report).with_suffix(".review.json")
+    if args.out:
+        out = pathlib.Path(args.out)
+    elif args.report == "-":
+        out = pathlib.Path("stdin.review.json")
+    else:
+        out = pathlib.Path(args.report).with_suffix(".review.json")
     out.write_text(json.dumps(doc, indent=2))
 
     print(f"\n{'SUBMIT-READY' if not failed else 'GAPS FOUND'} ({len(verdicts) - len(failed)}/{len(verdicts)} checks pass)")

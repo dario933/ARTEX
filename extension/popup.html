@@ -11,6 +11,7 @@
     #start { background: #1d4ed8; color: #fff; border: 0; border-radius: 4px; }
     #stop { background: #eee; border: 1px solid #ccc; border-radius: 4px; }
     #status { margin-top: 10px; line-height: 1.5; color: #333; }
+    #warning { margin-top: 6px; color: #b45309; font-size: 11px; line-height: 1.4; }
     #error { color: #b91c1c; white-space: pre-wrap; }
     .muted { color: #777; font-size: 11px; margin-top: 10px; line-height: 1.4; }
   </style>
@@ -20,6 +21,7 @@
 
   <label for="serverUrl">ARTEX URL</label>
   <input id="serverUrl" placeholder="http://localhost:8787" />
+  <div id="warning"></div>
   <label for="token">Token</label>
   <input id="token" type="password" placeholder="ARTEX JWT (localStorage artex_token)" />
 

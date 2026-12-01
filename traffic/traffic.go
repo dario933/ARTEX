@@ -482,13 +482,13 @@ func ensureExchangeRewritesHookColumns(ctx context.Context, conn *sql.Conn) erro
 	return nil
 }
 
-// hostOnly strips an optional :port, so passthrough keys match whether the host
-// arrives as "example.com:443" (CONNECT) or "example.com" (request URL).
+// hostOnly strips an optional :port and lowercases the host, so passthrough
+// keys match regardless of port or casing.
 func hostOnly(hostport string) string {
 	if h, _, err := net.SplitHostPort(hostport); err == nil {
-		return h
+		return strings.ToLower(h)
 	}
-	return hostport
+	return strings.ToLower(hostport)
 }
 
 // ProxyAddr returns the address workers should set as HTTP(S)_PROXY. A bare
@@ -614,7 +614,7 @@ func (t *Traffic) maybePassthrough(f *mproxy.Flow, err error) {
 	if err == nil || f == nil || f.Request == nil || f.Request.URL == nil || !proxyCausedErr(err) {
 		return
 	}
-	host := f.Request.URL.Hostname()
+	host := strings.ToLower(f.Request.URL.Hostname())
 	if host == "" {
 		return
 	}
@@ -636,6 +636,7 @@ const passthroughTTL = time.Minute
 // tunneling reports whether host is inside an unexpired passthrough mark.
 // An expired mark is removed so the next connection tries interception again.
 func (t *Traffic) tunneling(host string) bool {
+	host = strings.ToLower(host)
 	v, ok := t.pass.Load(host)
 	if !ok {
 		return false
@@ -794,8 +795,11 @@ VALUES(?,?,?,?,?,?,?)`,
 
 	if err := writeTrace(tx, id, lines, trace); err != nil {
 		var re *recordError
-		errors.As(err, &re)
-		fail(re.step, re.err)
+		if errors.As(err, &re) {
+			fail(re.step, re.err)
+		} else {
+			fail("writing rewrite trace", err)
+		}
 		return
 	}
 
@@ -1461,7 +1465,7 @@ FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
 	if err = t.db.QueryRow(`SELECT path FROM exchanges WHERE id=?`, id).Scan(&rel); err != nil {
 		return "", "", err
 	}
-	if strings.TrimSpace(rel) == "" {
+	if strings.TrimSpace(rel) == "" || !filepath.IsLocal(rel) {
 		return "", "", fmt.Errorf("exchange %s has no body record", id)
 	}
 	rb, _ := os.ReadFile(filepath.Join(t.dir, rel, "request.http"))
@@ -1537,7 +1541,7 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 		return 0, err
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
-	n, err := t.deleteWhere(tx, `host LIKE ?`, like)
+	n, rawN, err := t.deleteWhere(tx, `host LIKE ?`, like)
 	if err != nil {
 		return 0, err
 	}
@@ -1552,7 +1556,7 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 		return 0, errors.Join(fmt.Errorf("commit traffic index deletion: %w", err), restoreTrees(stageDir, moves))
 	}
 	t.reapStage(stageDir)
-	if n > 0 {
+	if n > 0 || rawN > 0 {
 		t.reclaim()
 		if err := t.gcBlobs(); err != nil {
 			return n, err
@@ -1588,7 +1592,7 @@ func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
 		return 0, 0, err
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
-	if deleted, err = t.deleteWhere(tx, `1=1`); err != nil {
+	if deleted, _, err = t.deleteWhere(tx, `1=1`); err != nil {
 		return 0, 0, err
 	}
 	// Staged before the commit so a filesystem failure can still abort the whole
@@ -1671,34 +1675,59 @@ func (t *Traffic) compactIndex() error {
 	return nil
 }
 
-// deleteWhere removes every trace of the exchanges matching the condition:
-// full-text index rows, bodies, blob references, and finally the index rows.
-// Order matters — each sub-select reads exchanges, so that table is emptied last.
-func (t *Traffic) deleteWhere(tx *sql.Tx, where string, args ...any) (int64, error) {
+// deleteWhere removes every trace of the exchanges and raw TCP/UDP captures
+// matching the condition: full-text index rows, bodies, stream messages,
+// rewrite traces, raw TCP/UDP records, blob references, and finally index rows.
+// Order matters — each sub-select reads its parent table, so that table is
+// emptied after its dependents.
+func (t *Traffic) deleteWhere(tx *sql.Tx, where string, args ...any) (exchangesDeleted int64, rawDeleted int64, err error) {
 	if t.fts {
 		// ex_fts is contentless and addressed by rowid, hence the rowid sub-select.
 		if _, err := tx.Exec(`DELETE FROM ex_fts WHERE rowid IN (SELECT rowid FROM exchanges WHERE `+where+`)`, args...); err != nil {
-			return 0, fmt.Errorf("delete full-text index: %w", err)
+			return 0, 0, fmt.Errorf("delete full-text index: %w", err)
 		}
 	}
 	if _, err := tx.Exec(`DELETE FROM exchange_bodies WHERE id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
-		return 0, fmt.Errorf("delete bodies: %w", err)
+		return 0, 0, fmt.Errorf("delete bodies: %w", err)
 	}
 	if _, err := tx.Exec(`DELETE FROM stream_messages WHERE exchange_id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
-		return 0, fmt.Errorf("delete stream messages: %w", err)
+		return 0, 0, fmt.Errorf("delete stream messages: %w", err)
 	}
 	if _, err := tx.Exec(`DELETE FROM exchange_rewrites WHERE exchange_id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
-		return 0, fmt.Errorf("delete rewrite trace: %w", err)
+		return 0, 0, fmt.Errorf("delete rewrite trace: %w", err)
 	}
 	if _, err := tx.Exec(`DELETE FROM blob_refs WHERE exchange_id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
-		return 0, fmt.Errorf("delete blob references: %w", err)
+		return 0, 0, fmt.Errorf("delete blob references: %w", err)
 	}
 	res, err := tx.Exec(`DELETE FROM exchanges WHERE `+where, args...)
 	if err != nil {
-		return 0, fmt.Errorf("delete index rows: %w", err)
+		return 0, 0, fmt.Errorf("delete index rows: %w", err)
 	}
-	n, _ := res.RowsAffected()
-	return n, nil
+	exchangesDeleted, _ = res.RowsAffected()
+
+	if _, err := tx.Exec(`DELETE FROM blob_refs WHERE exchange_id IN (SELECT id FROM raw_tcp_streams WHERE `+where+`)`, args...); err != nil {
+		return 0, 0, fmt.Errorf("delete raw tcp blob references: %w", err)
+	}
+	tcpRes, err := tx.Exec(`DELETE FROM raw_tcp_streams WHERE `+where, args...)
+	if err != nil {
+		return 0, 0, fmt.Errorf("delete raw tcp streams: %w", err)
+	}
+	if n, _ := tcpRes.RowsAffected(); n > 0 {
+		rawDeleted += n
+	}
+
+	if _, err := tx.Exec(`DELETE FROM blob_refs WHERE exchange_id IN (SELECT id FROM raw_udp_datagrams WHERE `+where+`)`, args...); err != nil {
+		return 0, 0, fmt.Errorf("delete raw udp blob references: %w", err)
+	}
+	udpRes, err := tx.Exec(`DELETE FROM raw_udp_datagrams WHERE `+where, args...)
+	if err != nil {
+		return 0, 0, fmt.Errorf("delete raw udp datagrams: %w", err)
+	}
+	if n, _ := udpRes.RowsAffected(); n > 0 {
+		rawDeleted += n
+	}
+
+	return exchangesDeleted, rawDeleted, nil
 }
 
 // hostTrees returns the on-disk directory of every host matching the condition.
@@ -1961,7 +1990,7 @@ func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64)
 	}
 	stage.tx = tx
 	for _, h := range unique {
-		n, err := t.deleteWhere(tx, `host=?`, h)
+		n, _, err := t.deleteWhere(tx, `host=?`, h)
 		if err != nil {
 			return fail(err)
 		}
@@ -2099,7 +2128,7 @@ func (t *Traffic) deleteArchivedHosts(hosts []string) error {
 	}
 	defer tx.Rollback() //nolint:errcheck
 	for _, host := range hosts {
-		if _, err := t.deleteWhere(tx, `host=?`, host); err != nil {
+		if _, _, err := t.deleteWhere(tx, `host=?`, host); err != nil {
 			return err
 		}
 	}

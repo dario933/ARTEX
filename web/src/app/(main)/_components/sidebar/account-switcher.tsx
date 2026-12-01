@@ -29,8 +29,9 @@ export function AccountSwitcher({
     readonly role: string;
   }>;
 }) {
-  const [activeUser, setActiveUser] = useState(users[0]);
+  const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
   const [pwOpen, setPwOpen] = useState(false);
+  const activeUser = users.find((u) => u.id === selectedUserId) ?? users[0];
 
   function handleLogout() {
     auth.clearToken();
@@ -53,10 +54,10 @@ export function AccountSwitcher({
         <DropdownMenuContent className="min-w-56 space-y-1 rounded-lg" side="bottom" align="end" sideOffset={4}>
           {users.map((user) => (
             <DropdownMenuItem
-              key={user.email}
+              key={user.id}
               className={cn("p-0", user.id === activeUser.id && "bg-accent/50")}
               aria-current={user.id === activeUser.id ? "true" : undefined}
-              onClick={() => setActiveUser(user)}
+              onClick={() => setSelectedUserId(user.id)}
             >
               <div className="flex w-full items-center gap-2 px-1 py-1.5">
                 <Avatar className="size-9 rounded-lg">

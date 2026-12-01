@@ -13,6 +13,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 )
@@ -724,5 +725,76 @@ func TestProfileDeleteRestoresQuotaBlockedIntentWhenFallbackAvailable(t *testing
 	state := task.llmStateSnapshot()
 	if len(state.ProfileIDs) != 0 || state.FailoverState != "default" {
 		t.Fatalf("task did not return to fallback state: %+v", state)
+	}
+}
+
+// Regression test for Bug 3: embedded SSE HTTP status codes (400/401/402/403)
+// are recognized via HTTPStatus() and "status NNN:" by both stream retry and
+// worker model_error retry classifiers.
+func TestEmbeddedHTTPStatusRetryClassification(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		err       error
+		retryable bool
+		quota     bool
+	}{
+		{
+			name:      "embedded 400",
+			err:       &llmrec.EmbeddedProviderError{Status: 400, Message: "status 400: Invalid grammar specification"},
+			retryable: false,
+		},
+		{
+			name:      "embedded 400 wrapped without status text",
+			err:       fmt.Errorf("worker: %w", &llmrec.EmbeddedProviderError{Status: 400, Message: "(400) bad request"}),
+			retryable: false,
+		},
+		{
+			name:      "embedded 402 quota",
+			err:       &llmrec.EmbeddedProviderError{Status: 402, Message: "status 402: Payment Required"},
+			retryable: false,
+			quota:     true,
+		},
+		{
+			name:      "embedded 403 policy refusal",
+			err:       &llmrec.EmbeddedProviderError{Status: 403, Message: "status 403: cybersecurity risk [provider_code=cyber_policy]"},
+			retryable: false,
+		},
+		{
+			name:      "embedded 500 transient",
+			err:       &llmrec.EmbeddedProviderError{Status: 500, Message: "status 500: upstream failure"},
+			retryable: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isRetryableStreamError(tc.err); got != tc.retryable {
+				t.Errorf("isRetryableStreamError(%v) = %v, want %v", tc.err, got, tc.retryable)
+			}
+			if got := retryableWorkerModelError(harness.ReasonModelError, tc.err); got != tc.retryable {
+				t.Errorf("retryableWorkerModelError(%v) = %v, want %v", tc.err, got, tc.retryable)
+			}
+			if got := isQuotaExhaustedError(tc.err); got != tc.quota {
+				t.Errorf("isQuotaExhaustedError(%v) = %v, want %v", tc.err, got, tc.quota)
+			}
+		})
+	}
+}
+
+func TestTaskLLMStreamDoesNotRetryEmbedded400(t *testing.T) {
+	resetLLMFailStreaksForTest()
+	defer withZeroRetryBackoff()()
+	emb400 := &llmrec.EmbeddedProviderError{Status: 400, Message: "status 400: Invalid grammar specification"}
+	prov := &scriptedLLMProvider{err: emb400}
+	hooks := taskLLMStreamHooks{
+		current: func(context.Context) (taskLLMSelection, error) {
+			return taskLLMSelection{provider: prov}, nil
+		},
+	}
+	_, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks))
+	if !errors.Is(err, emb400) {
+		t.Fatalf("err = %v, want %v", err, emb400)
+	}
+	if prov.calls != 1 {
+		t.Fatalf("embedded 400 was retried: calls=%d, want 1", prov.calls)
 	}
 }

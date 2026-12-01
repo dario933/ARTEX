@@ -68,11 +68,15 @@ fingerprinted versions; wpscan actively probes for unauthenticated vulns, enumer
 users and plugins, and can check for known exploitable plugin/theme issues. The
 baked wrapper dry-parses your arguments against the binary's OWN parser before any
 scan, so a flag 3.8.28 does not accept is rejected immediately with wpscan's exact
-error text — correct it from that message, don't guess flags. Guard v7 (2026-11-28):
-the preflight neutralizes every path-writing option (`-o`/`--output` in all token
-forms, `--cookie-jar`, `--cache-dir`) to `/dev/null` and runs under a throwaway
-HOME/CWD, so the preflight stage alone can never create or modify your report file;
-on a clean parse the real binary runs with your unmodified argv, HOME and CWD.
+error text — correct it from that message, don't guess flags. Guard v9c:
+the preflight runs in the caller's real CWD with a throwaway HOME, rewrites
+`--url` to a dead loopback host (`http://127.0.0.1:1`), swaps non-empty
+path-writing options (`-o`/`--output`, `--cookie-jar`, `--cache-dir`) in place
+to temp targets, inserts containment flags (`--output`, `--cookie-jar`,
+`--cache-dir`, `--proxy http://127.0.0.1:1`) before any `--` terminator, and
+refuses dangling value-requiring flags, so preflight can neither hit the
+network nor modify your report files; on a clean parse the real binary runs
+with your unmodified argv, HOME, and CWD.
 
 - Enumerate users and content (read-only, no auth). 3.8.28 enumerate specifiers
   (authoritative list: `wpscan --hh`): `u` user IDs (range, e.g. `u1-10`), `ap` all

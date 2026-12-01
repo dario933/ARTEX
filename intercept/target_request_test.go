@@ -752,3 +752,39 @@ func TestRequestTargetsRejectsBadScope(t *testing.T) {
 		}
 	}
 }
+
+// A tool-specific proxy marks the opened target request and resulting pin as
+// name-only even when no global upstream proxy is configured.
+func TestOpenTargetRequestHonorsToolProxy(t *testing.T) {
+	d := targetTestDB(t)
+	ic := New(d)
+	ic.SetToolProxyCheck(func(tool string) bool { return tool == "CustomProxiedTool" })
+	scope := taskScope(t, d, ic, time.Minute)
+	tgt := target("app.example.com", 443, "203.0.113.7")
+
+	ch := make(chan TargetResult, 1)
+	go func() {
+		ch <- ic.RequestTargets(context.Background(), scope, "CustomProxiedTool", webFetchInput, []TargetRequest{tgt}, nil)
+	}()
+	id := oneOpenRow(t, d, scope)
+	row, err := d.GetInterceptDetail(id)
+	if err != nil || row == nil || len(row.Audit.Targets) != 1 {
+		t.Fatalf("GetInterceptDetail(%d) = %+v, %v", id, row, err)
+	}
+	if !row.Audit.Targets[0].NameOnlyEffective {
+		t.Fatalf("expected NameOnlyEffective=true for tool-proxied request, got %+v", row.Audit.Targets[0])
+	}
+	if !strings.Contains(row.Reason, "This approval is name-only.") {
+		t.Fatalf("expected name-only reason, got %q", row.Reason)
+	}
+	if err := ic.Decide(id, true, "ARTEX", ""); err != nil {
+		t.Fatal(err)
+	}
+	if res := result(t, ch); res.Code != "" {
+		t.Fatalf("request result = %+v, want approved", res)
+	}
+	got := pins(t, d, scope)
+	if len(got) != 1 || !got[0].NameOnlyEffective {
+		t.Fatalf("pins = %+v, want one pin with NameOnlyEffective=true", got)
+	}
+}

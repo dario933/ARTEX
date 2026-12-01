@@ -43,25 +43,59 @@ ASSUME_YES=0
 die() { echo "error: $*" >&2; exit 1; }
 info() { echo "· $*" >&2; }
 
-usage() { sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+usage() { sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+
+# Redact password from URI (scheme://user:pass@host) or libpq key=value DSNs.
+redact_dsn() {
+  printf '%s' "$1" | sed -E \
+    -e 's#(://[^/:@[:space:]]+):[^@[:space:]]*@#\1:***@#g' \
+    -e "s/(^|[[:space:]])password='([^'\\\\]|\\\\.)*'/\1password=***/g" \
+    -e 's/(^|[[:space:]])password=[^[:space:]]+/\1password=***/g'
+}
+
+# Read only POSTGRES_{USER,DB,PASSWORD} from .env line by line without sourcing
+# or eval (handling optional quotes and Compose $$ escaping).
+load_pg_dotenv() {
+  local file="$1" line key val
+  [[ -f "$file" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    [[ "$line" == export[[:space:]]* ]] && line="${line#export}" && line="${line#"${line%%[![:space:]]*}"}"
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    case "$val" in
+      \"*\") val="${val#\"}"; val="${val%\"}" ;;
+      \'*\') val="${val#\'}"; val="${val%\'}" ;;
+    esac
+    val="${val//\$\$/\$}"
+    case "$key" in
+      POSTGRES_USER)     POSTGRES_USER="$val" ;;
+      POSTGRES_DB)       POSTGRES_DB="$val" ;;
+      POSTGRES_PASSWORD) POSTGRES_PASSWORD="$val" ;;
+    esac
+  done < "$file"
+}
 
 # ---- Argument parsing -------------------------------------------------------
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -m|--mode)        MODE="${2:-}"; shift 2 ;;
-    --dsn)            DSN="${2:-}"; shift 2 ;;
-    -H|--host)        HOST="${2:-}"; shift 2 ;;
-    -P|--port)        PORT="${2:-}"; shift 2 ;;
-    -U|--user)        USER="${2:-}"; shift 2 ;;
-    -W|--db-password) DBPASS="${2:-}"; shift 2 ;;
-    -d|--dbname)      DBNAME="${2:-}"; shift 2 ;;
-    --sslmode)        SSLMODE="${2:-}"; shift 2 ;;
-    --config)         CONFIG="${2:-}"; shift 2 ;;
-    -c|--container)   CONTAINER="${2:-}"; shift 2 ;;
-    --exec)           EXEC_KIND="${2:-}"; shift 2 ;;
-    -p|--new-password) NEWPASS="${2:-}"; shift 2 ;;
-    -y|--yes)         ASSUME_YES=1; shift ;;
-    -h|--help)        usage ;;
+    -m|--mode)         [[ $# -ge 2 ]] || die "$1 requires a value"; MODE="$2"; shift 2 ;;
+    --dsn)             [[ $# -ge 2 ]] || die "$1 requires a value"; DSN="$2"; shift 2 ;;
+    -H|--host)         [[ $# -ge 2 ]] || die "$1 requires a value"; HOST="$2"; shift 2 ;;
+    -P|--port)         [[ $# -ge 2 ]] || die "$1 requires a value"; PORT="$2"; shift 2 ;;
+    -U|--user)         [[ $# -ge 2 ]] || die "$1 requires a value"; USER="$2"; shift 2 ;;
+    -W|--db-password)  [[ $# -ge 2 ]] || die "$1 requires a value"; DBPASS="$2"; shift 2 ;;
+    -d|--dbname)       [[ $# -ge 2 ]] || die "$1 requires a value"; DBNAME="$2"; shift 2 ;;
+    --sslmode)         [[ $# -ge 2 ]] || die "$1 requires a value"; SSLMODE="$2"; shift 2 ;;
+    --config)          [[ $# -ge 2 ]] || die "$1 requires a value"; CONFIG="$2"; shift 2 ;;
+    -c|--container)    [[ $# -ge 2 ]] || die "$1 requires a value"; CONTAINER="$2"; shift 2 ;;
+    --exec)            [[ $# -ge 2 ]] || die "$1 requires a value"; EXEC_KIND="$2"; shift 2 ;;
+    -p|--new-password) [[ $# -ge 2 ]] || die "$1 requires a value"; NEWPASS="$2"; shift 2 ;;
+    -y|--yes)          ASSUME_YES=1; shift ;;
+    -h|--help)         usage ;;
     *) die "unknown argument: $1 (see -h for usage)" ;;
   esac
 done
@@ -180,7 +214,7 @@ if [[ "$MODE" == "local" ]]; then
   declare -a PSQL_ARGS=()
   if [[ -n "$DSN" ]]; then
     PSQL_ARGS=("$DSN")
-    target="$DSN"
+    target="$(redact_dsn "$DSN")"
   else
     [[ -n "$USER"   ]] || die "missing database user (-U) or a valid config.json/DSN"
     [[ -n "$DBNAME" ]] || die "missing database name (-d) or a valid config.json/DSN"
@@ -216,10 +250,7 @@ else
   fi
 
   # psql credentials inside the container: command line first, then POSTGRES_* from .env, then compose defaults (artex)
-  if [[ -f .env ]]; then
-    # shellcheck disable=SC1091
-    set -a; . ./.env; set +a
-  fi
+  load_pg_dotenv .env
   DUSER="${USER:-${POSTGRES_USER:-artex}}"
   DNAME="${DBNAME:-${POSTGRES_DB:-artex}}"
   [[ -n "$DBPASS" ]] && export PGPASSWORD="$DBPASS"

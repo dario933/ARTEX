@@ -27,6 +27,7 @@ type taskAgentBundle struct {
 	workerRuntime  *taskLLMRuntime
 	mainRuntime    *taskLLMRuntime
 	pl             *agent.Planner
+	compactor      *agent.Compactor
 	wk             *agent.Worker
 	main           *agent.MainAgent
 }
@@ -658,13 +659,20 @@ func isRetryableStreamError(err error) bool {
 	if isQuotaExhaustedError(err) {
 		return false
 	}
+	var statusErr interface{ HTTPStatus() int }
+	if errors.As(err, &statusErr) {
+		switch statusErr.HTTPStatus() {
+		case 400, 401, 402, 403, 404, 413, 422:
+			return false
+		}
+	}
 	s := strings.ToLower(err.Error())
 	if strings.Contains(s, "too long") || strings.Contains(s, "context length") ||
 		strings.Contains(s, "context_length") || strings.Contains(s, "maximum context") ||
 		strings.Contains(s, "status 413") {
 		return false
 	}
-	for _, code := range []string{"status 400", "status 401", "status 403", "status 404", "status 422"} {
+	for _, code := range []string{"status 400", "status 401", "status 402", "status 403", "status 404", "status 422"} {
 		if strings.Contains(s, code) {
 			return false
 		}
@@ -783,8 +791,30 @@ func (s *Server) taskRuntimeAvailable(t *Task, agentKeys ...string) bool {
 
 func (s *Server) invalidateTaskAgents() {
 	s.taskAgentMu.Lock()
+	old := s.taskAgents
 	s.taskAgents = map[string]*taskAgentBundle{}
 	s.taskAgentMu.Unlock()
+	for _, bundle := range old {
+		if bundle != nil && bundle.compactor != nil {
+			bundle.compactor.CancelAll()
+		}
+	}
+}
+
+func (s *Server) taskCompactor(taskID string) *agent.Compactor {
+	s.taskAgentMu.Lock()
+	bundle := s.taskAgents[taskID]
+	s.taskAgentMu.Unlock()
+	if bundle == nil {
+		return nil
+	}
+	return bundle.compactor
+}
+
+func (s *Server) cancelTaskCompaction(taskID string) {
+	if comp := s.taskCompactor(taskID); comp != nil {
+		comp.CancelAll()
+	}
 }
 
 func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
@@ -828,7 +858,8 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	// cold-digest §7: background compaction of cold nodes. This per-task planner set
 	// (agentsForTask) is exactly what the engine actually drives through the authoritative
 	// resolver, so the Compactor must hook in here. The planner provider goes through task routing (§4: same model as the agent, resolved with the task's LLM chain); compaction uses Complete to generate the body in one shot.
-	pl.SetCompactor(agent.NewCompactor(plannerRuntime, "task-router"))
+	comp := agent.NewCompactor(plannerRuntime, "task-router")
+	pl.SetCompactor(comp)
 	// RSI shadow mode: select evidence-backed lessons for this task. Off by
 	// default; shadow logs what would be shown, inject appends the block.
 	s.wireTaskLessons(t, wk, pl)
@@ -844,7 +875,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	main.SetSteerWork(s.engine.SteerWork) // steer_work: real-time course correction on running work by a human
 	bundle := &taskAgentBundle{
 		runtime: goalRuntime, plannerRuntime: plannerRuntime, workerRuntime: workerRuntime,
-		mainRuntime: mainRuntime, pl: pl, wk: wk, main: main,
+		mainRuntime: mainRuntime, pl: pl, compactor: comp, wk: wk, main: main,
 	}
 	s.taskAgents[t.ID] = bundle
 	return bundle

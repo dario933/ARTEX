@@ -11,6 +11,7 @@ package llmpool
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 )
@@ -170,9 +171,12 @@ func (r *Registry) Trip(id int64, errMsg string, hard bool) (tripped bool) {
 // Pool applies:
 //
 //   - a completed call (err == nil) clears the state with Pass;
-//   - a failure that does not trigger failover (context cancellation, a
-//     deterministic 4xx) is ignored on a stream, and clears the state on an
-//     atomic call, matching Complete's non-failover path;
+//   - a cancelled or timed-out call (ctx.Err() != nil, context.Canceled, or
+//     context.DeadlineExceeded) is ignored on both streams and atomic calls,
+//     never clearing or tripping breaker state;
+//   - a non-failover HTTP rejection (e.g. deterministic 400) is ignored on a
+//     stream, and clears the state on an atomic call, matching Complete's
+//     non-failover path;
 //   - a failover-eligible stream failure trips only before the first event:
 //     after that the caller already has output and the state is left alone;
 //   - a failover-eligible atomic failure trips.
@@ -186,6 +190,9 @@ func (r *Registry) RecordCall(ctx context.Context, id int64, stream, committed b
 	}
 	if err == nil {
 		r.Pass(id)
+		return false, ""
+	}
+	if (ctx != nil && ctx.Err() != nil) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false, ""
 	}
 	if !shouldFailover(ctx, err) {

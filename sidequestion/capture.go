@@ -104,6 +104,13 @@ func Attach(ctx context.Context, parent Parent, deps harness.QueryDeps, provider
 	return context.WithValue(ctx, captureKey{}, c), deps
 }
 
+func (c *Capture) hasSnapshot() bool {
+	c.mu.Lock()
+	ok := c.last != nil
+	c.mu.Unlock()
+	return ok
+}
+
 func (c *Capture) save(req llm.CompletionRequest, model Model) {
 	copy, err := CloneRequest(req)
 	if err != nil {
@@ -158,7 +165,16 @@ func (p *boundProvider) Stream(ctx context.Context, req llm.CompletionRequest) i
 			}
 			return
 		}
-		c.save(req, p.model)
+		// If no snapshot has been published yet, publish before starting the
+		// stream so side questions can attach immediately while the first turn
+		// is in flight. Once a valid snapshot exists, wait for the first
+		// non-error event before publishing so an immediately failing attempt
+		// does not overwrite the valid published snapshot's model.
+		published := false
+		if !c.hasSnapshot() {
+			c.save(req, p.model)
+			published = true
+		}
 		acc := llm.NewAccumulator()
 		failed := false
 		complete := false
@@ -166,6 +182,10 @@ func (p *boundProvider) Stream(ctx context.Context, req llm.CompletionRequest) i
 			if err != nil {
 				failed = true
 			} else {
+				if !published {
+					c.save(req, p.model)
+					published = true
+				}
 				acc.Add(ev)
 				if ev.Type == llm.SEMessageStop {
 					complete = true

@@ -31,6 +31,11 @@ import (
 	"github.com/Autumn-27/norma/transcript"
 )
 
+type compactionRun struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
 // Compactor performs background cold-node compaction for many explorations.
 type Compactor struct {
 	prov     llm.Provider
@@ -41,7 +46,7 @@ type Compactor struct {
 	maxDur   time.Duration // hard cap on one background compaction
 
 	mu      sync.Mutex
-	running map[int64]bool
+	active  map[int64]*compactionRun
 	lastRun map[int64]time.Time
 }
 
@@ -56,7 +61,7 @@ func NewCompactor(prov llm.Provider, model string) *Compactor {
 		m:        8,
 		cooldown: 60 * time.Second,
 		maxDur:   5 * time.Minute,
-		running:  map[int64]bool{},
+		active:   map[int64]*compactionRun{},
 		lastRun:  map[int64]time.Time{},
 	}
 }
@@ -79,13 +84,12 @@ func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore)
 	if !needMinor && !needMajor {
 		return
 	}
-	if !c.tryStart(ts.ID()) {
+	bg, run, ok := c.tryStart(ctx, ts.ID())
+	if !ok {
 		return // already running, or within cooldown — the derived state is eventually consistent; compress next round
 	}
 	go func() {
-		defer c.finish(ts.ID())
-		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.maxDur)
-		defer cancel()
+		defer c.finish(ts.ID(), run)
 		// Compression is a bare provider call (compress calls prov.Complete directly) and
 		// does not go through agentcore's session loop, so the ctx carries no session id;
 		// gateways that do prompt caching / sticky routing by session-id header
@@ -101,6 +105,65 @@ func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore)
 		}
 	}()
 	_ = round
+}
+
+// Cancel signals any in-flight background compaction for expID to stop.
+// Safe to call on a nil Compactor or when no compaction is active.
+func (c *Compactor) Cancel(expID int64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	run := c.active[expID]
+	c.mu.Unlock()
+	if run != nil {
+		run.cancel()
+	}
+}
+
+// Wait blocks until any in-flight background compaction for expID finishes.
+// Safe to call on a nil Compactor or when no compaction is active.
+func (c *Compactor) Wait(expID int64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	run := c.active[expID]
+	c.mu.Unlock()
+	if run != nil {
+		<-run.done
+	}
+}
+
+// CancelAll signals every in-flight background compaction managed by this
+// Compactor to stop. Safe to call on a nil Compactor.
+func (c *Compactor) CancelAll() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(c.active))
+	for _, run := range c.active {
+		if run != nil && run.cancel != nil {
+			cancels = append(cancels, run.cancel)
+		}
+	}
+	c.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
+// ActiveCount returns the number of currently running background compactions.
+// Safe to call on a nil Compactor.
+func (c *Compactor) ActiveCount() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	n := len(c.active)
+	c.mu.Unlock()
+	return n
 }
 
 // maintain bumps round_no, recomputes hot/cold over the whole graph, and applies
@@ -181,7 +244,13 @@ func (c *Compactor) minor(ctx context.Context, ts *db.ExplorationStore) {
 		return // this batch has no ≥2 connected/shared-parent block — nothing to fold (§7)
 	}
 	for _, b := range blocks {
+		if ctx.Err() != nil {
+			return
+		}
 		c.foldBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, nil))
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	// A minor may have pushed the segment count over M → merge in the same run.
 	if ad, e := ts.ActiveDigests(); e == nil && len(ad) >= c.m {
@@ -243,10 +312,16 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 			stale = append(stale, d.ID)
 		}
 	}
+	if ctx.Err() != nil {
+		return
+	}
 	if err := ts.SupersedeDigests(stale); err != nil {
 		log.Printf("[compaction] supersede exp=%d: %v", ts.ID(), err)
 	}
 	for _, b := range toCreate {
+		if ctx.Err() != nil {
+			return
+		}
 		c.foldBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, active))
 	}
 }
@@ -256,9 +331,15 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 // changed, so any member that has since gone hot (revived) is dropped from the
 // covers set. If the block dissolves below K it is skipped.
 func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int) {
+	if ctx.Err() != nil {
+		return
+	}
 	body, err := c.compress(ctx, g, b, nodeByID)
 	if err != nil {
 		log.Printf("[compaction] compress exp=%d block=%v: %v", ts.ID(), b.Members, err)
+		return
+	}
+	if ctx.Err() != nil {
 		return
 	}
 	// Re-read fresh state and drop any member that revived while we compressed.
@@ -309,25 +390,36 @@ func (c *Compactor) generationFor(b block, active []*db.Node) int {
 	return best + 1
 }
 
-// tryStart acquires the per-task compaction lock, honoring the cooldown.
-func (c *Compactor) tryStart(expID int64) bool {
+// tryStart acquires the per-task compaction lock, honoring the cooldown, and
+// registers a cancellable background context + completion channel for Cancel/Wait.
+func (c *Compactor) tryStart(ctx context.Context, expID int64) (context.Context, *compactionRun, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.running[expID] {
-		return false
+	if _, ok := c.active[expID]; ok {
+		return nil, nil, false
 	}
 	if t, ok := c.lastRun[expID]; ok && time.Since(t) < c.cooldown {
-		return false
+		return nil, nil, false
 	}
-	c.running[expID] = true
-	return true
+	base := context.Background()
+	if ctx != nil {
+		base = context.WithoutCancel(ctx)
+	}
+	bg, cancel := context.WithTimeout(base, c.maxDur)
+	run := &compactionRun{cancel: cancel, done: make(chan struct{})}
+	c.active[expID] = run
+	return bg, run, true
 }
 
-func (c *Compactor) finish(expID int64) {
+func (c *Compactor) finish(expID int64, run *compactionRun) {
+	run.cancel()
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.running[expID] = false
+	if c.active[expID] == run {
+		delete(c.active, expID)
+	}
 	c.lastRun[expID] = time.Now()
+	c.mu.Unlock()
+	close(run.done)
 }
 
 // --- helpers: db ↔ coldgraph ---

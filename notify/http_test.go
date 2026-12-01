@@ -125,3 +125,25 @@ func TestDoJSONRejectsOversizedResponse(t *testing.T) {
 		t.Errorf("oversized responses should be read length-capped and truncated, error message length %d", len(err.Error()))
 	}
 }
+
+func TestHTTPClientRefusesHTTPSDowngradeRedirect(t *testing.T) {
+	fromHTTPS := httptest.NewRequest(http.MethodPost, "https://hooks.example.com/v1/send", nil)
+	toHTTP := httptest.NewRequest(http.MethodPost, "http://hooks.example.com/v1/send", nil)
+	if err := httpClient.CheckRedirect(toHTTP, []*http.Request{fromHTTPS}); err == nil {
+		t.Fatal("expected https -> http redirect to be rejected")
+	} else if !strings.Contains(err.Error(), "downgrade") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Same-host HTTPS -> HTTPS redirect remains allowed.
+	toHTTPS := httptest.NewRequest(http.MethodPost, "https://hooks.example.com/v2/send", nil)
+	if err := httpClient.CheckRedirect(toHTTPS, []*http.Request{fromHTTPS}); err != nil {
+		t.Fatalf("same-host https -> https redirect should be allowed: %v", err)
+	}
+
+	// Cross-host redirect remains rejected.
+	toOtherHost := httptest.NewRequest(http.MethodPost, "https://evil.example.com/v1/send", nil)
+	if err := httpClient.CheckRedirect(toOtherHost, []*http.Request{fromHTTPS}); err == nil {
+		t.Fatal("expected cross-host redirect to be rejected")
+	}
+}

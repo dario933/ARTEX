@@ -12,7 +12,7 @@ import { Dialog, DialogClose, DialogContent, DialogFooter, DialogHeader, DialogT
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { t } from "@/i18n";
-import { api } from "@/lib/api";
+import { ApiError, api } from "@/lib/api";
 import { auth } from "@/lib/auth";
 
 export default function LoginPage() {
@@ -72,8 +72,12 @@ export default function LoginPage() {
       const { token } = await api.login("ARTEX", password);
       auth.setToken(token);
       window.location.replace("/function/tasks");
-    } catch {
-      setError(t("Incorrect username or password"));
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setError(err.status === 401 ? t("Incorrect username or password") : err.message);
+      } else {
+        setError(t("Unable to connect to the backend service"));
+      }
     } finally {
       setLoading(false);
     }
@@ -82,7 +86,11 @@ export default function LoginPage() {
   if (checking) {
     return (
       // Prerendered in the build-time locale; the reader's locale may differ for this brief state.
-      <div role="status" className="flex min-h-dvh items-center justify-center text-muted-foreground" suppressHydrationWarning>
+      <div
+        role="status"
+        className="flex min-h-dvh items-center justify-center text-muted-foreground"
+        suppressHydrationWarning
+      >
         {t("Checking login state…")}
       </div>
     );
@@ -169,7 +177,9 @@ export default function LoginPage() {
             <div className="space-y-0.5">
               <DialogTitle className="text-base">{t("ARTEX Terms of Use and Disclaimer")}</DialogTitle>
               <p className="text-xs text-muted-foreground">
-                {t("Version v1.1 · Effective 2026-10-11 · Please read all the following terms in full before signing in")}
+                {t(
+                  "Version v1.1 · Effective 2026-10-11 · Please read all the following terms in full before signing in",
+                )}
               </p>
             </div>
           </DialogHeader>

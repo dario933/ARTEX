@@ -3,10 +3,13 @@ package traffic
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -447,5 +450,84 @@ func TestTrafficArchiveUnknownVersionRefused(t *testing.T) {
 		if _, err := tr.ImportArchive(dir); err == nil || !strings.Contains(err.Error(), "unsupported traffic archive version") {
 			t.Fatalf("ImportArchive(version=%d) err = %v, want unsupported version error", ver, err)
 		}
+	}
+}
+
+func TestImportArchiveWritesBlobsWithRestrictedPerms(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file permissions not enforced on Windows")
+	}
+	tr, err := Open(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+
+	blobData := []byte("sensitive-archived-body")
+	sum := sha256.Sum256(blobData)
+	hash := hex.EncodeToString(sum[:])
+
+	archiveDir := filepath.Join(t.TempDir(), "archive")
+	if err := os.MkdirAll(filepath.Join(archiveDir, "blobs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(archiveDir, "blobs", hash+".bin"), blobData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snap := ArchiveSnapshot{
+		Version: archiveVersionV2,
+		Blobs:   []string{hash},
+		Exchanges: []ArchiveExchange{
+			{
+				ID: "perm-ex-1", TS: 1, Host: "perm.example", Method: "GET",
+				URLTemplate: "/", URL: "https://perm.example/", Status: 200,
+				RespBlob: hash, RespLen: len(blobData),
+			},
+		},
+	}
+	if err := os.WriteFile(filepath.Join(archiveDir, "traffic.json"), []byte(mustJSON(t, snap)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if n, err := tr.ImportArchive(archiveDir); err != nil || n != 1 {
+		t.Fatalf("ImportArchive = (%d, %v), want (1, nil)", n, err)
+	}
+	bucketDir := filepath.Join(tr.dir, "_blobs", "sha256", hash[:2])
+	blobFile := filepath.Join(bucketDir, hash+".bin")
+	dInfo, err := os.Stat(bucketDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fInfo, err := os.Stat(blobFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("blob bucket dir mode = %o, want 0700", dInfo.Mode().Perm())
+	}
+	if fInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("blob file mode = %o, want 0600", fInfo.Mode().Perm())
+	}
+}
+
+func TestLegacyPathTraversalRejected(t *testing.T) {
+	tr, err := Open(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+
+	if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES('bad-legacy',1,'evil.example','GET','/','https://evil.example/',200,'text/plain',0,0,'../../etc')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := tr.Get("bad-legacy"); err == nil {
+		t.Fatal("Get accepted non-local legacy path")
+	}
+	if _, _, _, _, err := tr.loadFullExchange("bad-legacy", "../../etc"); err == nil {
+		t.Fatal("loadFullExchange accepted non-local legacy path")
+	}
+	if _, err := tr.ExportHosts([]string{"evil.example"}, filepath.Join(t.TempDir(), "out")); err == nil {
+		t.Fatal("ExportHosts accepted non-local legacy path")
 	}
 }

@@ -535,3 +535,20 @@ func TestPinUsedRecordsEffectiveNameOnly(t *testing.T) {
 		t.Fatalf("rows %v, target %+v; want a name-only first use", got, g.store.logged[0].Audit.Targets[0])
 	}
 }
+
+// UDP forwarding is direct (never via HTTP upstream proxy), so a name-only pin
+// must return the already-resolved and rule-checked IPv4 address from ct.ips
+// instead of doing a second unchecked DNS lookup via net.DefaultResolver.
+func TestResolveTargetUDP4UsesCheckedIPsForNameOnlyPin(t *testing.T) {
+	g, _ := dialGate(t)
+	g.res.set("udp-nameonly.invalid", "203.0.113.42")
+	g.pin("udp-nameonly.invalid", 5353, "203.0.113.7").NameOnlyEffective = true
+
+	addr, err := PinnedUDP4Resolver("socks5-udp", true)(g.ctx(), "udp-nameonly.invalid:5353")
+	if err != nil {
+		t.Fatalf("PinnedUDP4Resolver(name-only): %v", err)
+	}
+	if addr == nil || addr.IP.String() != "203.0.113.42" || addr.Port != 5353 {
+		t.Fatalf("resolved addr = %v, want 203.0.113.42:5353", addr)
+	}
+}

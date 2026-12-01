@@ -17,6 +17,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
+import { auth } from "@/lib/auth";
 
 export function ChangePasswordDialog({
   open,
@@ -53,8 +54,10 @@ export function ChangePasswordDialog({
     api
       .changePassword(oldPassword, newPassword)
       .then(() => {
-        toast.success(t("Password changed"));
+        toast.success(t("Password changed. Please sign in again."));
         onOpenChange(false);
+        auth.clearToken();
+        window.location.replace("/login");
       })
       .catch((err) => toast.error(t("Change failed: {error}", { error: (err as Error).message })))
       .finally(() => setSaving(false));
@@ -62,7 +65,7 @@ export function ChangePasswordDialog({
 
   // The username stays bold; it is placed through a placeholder so the sentence is translated whole.
   const [descBefore, descAfter = ""] = t(
-    "The username is fixed as {username}. Enter the current password to verify; login tokens issued before the change stay valid until they expire.",
+    "The username is fixed as {username}. Enter the current password to verify; changing the password immediately invalidates existing login sessions and requires signing in again.",
   ).split("{username}");
 
   return (

@@ -126,12 +126,14 @@ func (b *bodyLimitWriter) Flush() {
 
 func (b *bodyLimitWriter) Unwrap() http.ResponseWriter { return b.ResponseWriter }
 
-// limitRequestBody caps a non-multipart body at decodeMaxBytes and passes the
-// real ResponseWriter into MaxBytesReader. A handler that then answers 400 for
-// that read is rewritten to 413.
+// limitRequestBody caps a non-multipart-upload body at decodeMaxBytes and
+// passes the real ResponseWriter into MaxBytesReader. A handler that then
+// answers 400 for that read is rewritten to 413. Only actual multipart upload
+// routes are exempt, so JSON endpoints cannot bypass the cap by sending a
+// multipart Content-Type header.
 func limitRequestBody(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Body == nil || r.Body == http.NoBody || isMultipart(r) {
+		if r.Body == nil || r.Body == http.NoBody || (isMultipart(r) && isMultipartUploadRoute(r)) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -139,6 +141,18 @@ func limitRequestBody(next http.Handler) http.Handler {
 		r.Body = body
 		next.ServeHTTP(&bodyLimitWriter{ResponseWriter: w, tooLarge: func() bool { return body.tooLarge }}, r)
 	})
+}
+
+func isMultipartUploadRoute(r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		return false
+	}
+	switch r.URL.Path {
+	case "/api/workspace/upload", "/api/chat/upload", "/api/skills/upload":
+		return true
+	default:
+		return false
+	}
 }
 
 func isMultipart(r *http.Request) bool {
@@ -240,9 +254,11 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// Main-agent runs use a separate context from planner/workers. Cancel it, then
-	// wait until both execution domains have returned before removing transcripts.
+	// Main-agent runs and background cold-digest compactions use separate contexts
+	// from planner/workers. Cancel both, then wait until every execution domain
+	// has returned before removing transcripts or deleting task rows.
 	s.cancelTaskChat(id, agent.AbortTaskDeleted)
+	s.cancelTaskCompaction(id)
 	drainCtx, cancelDrain := context.WithTimeout(r.Context(), taskDeleteDrainTimeout)
 	defer cancelDrain()
 	if err := s.waitTaskQuiescent(drainCtx, id); err != nil {
@@ -294,7 +310,9 @@ func (s *Server) waitTaskQuiescent(ctx context.Context, taskID string) error {
 		s.chatMu.Lock()
 		chatBusy := s.chatBusy[taskID]
 		s.chatMu.Unlock()
-		if s.engine.inflightCount(taskID) == 0 && !chatBusy {
+		comp := s.taskCompactor(taskID)
+		compBusy := comp != nil && comp.ActiveCount() > 0
+		if s.engine.inflightCount(taskID) == 0 && !chatBusy && !compBusy {
 			return nil
 		}
 		select {
@@ -1437,8 +1455,36 @@ func warnBrokenSkills(dir string) {
 		if s.Dir == "" || s.Name == filepath.Base(s.Dir) {
 			continue
 		}
-		log.Printf("[skill] %s: frontmatter did not parse (loaded under the directory name; description and mcps are empty) - fix the YAML in %s", s.Name, filepath.Join(s.Dir, "SKILL.md"))
+		log.Printf("[skill] %s: frontmatter did not parse (loaded under the directory name; description and mcps are empty) - fix the YAML in %s", s.Name, skillLoadedPath(dir, s))
 	}
+}
+
+// skillLoadedPath returns the actual markdown file a skill was loaded from:
+// <s.Dir>/SKILL.md for directory-scoped skills, or the bare .md file inside
+// rootDir for flat-file skills.
+func skillLoadedPath(rootDir string, s skill.Skill) string {
+	if filepath.Clean(s.Dir) != filepath.Clean(rootDir) {
+		return filepath.Join(s.Dir, "SKILL.md")
+	}
+	cand := filepath.Join(s.Dir, s.Name+".md")
+	if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+		return cand
+	}
+	if entries, err := os.ReadDir(s.Dir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
+				continue
+			}
+			p := filepath.Join(s.Dir, e.Name())
+			if data, rerr := os.ReadFile(p); rerr == nil && skillNameFromFrontmatter(data) == s.Name {
+				return p
+			}
+		}
+	}
+	if fi, err := os.Stat(filepath.Join(s.Dir, "SKILL.md")); err == nil && !fi.IsDir() {
+		return filepath.Join(s.Dir, "SKILL.md")
+	}
+	return cand
 }
 
 // rewriteSkillFrontmatter parses the SKILL.md YAML frontmatter and replaces the
@@ -1691,7 +1737,13 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		out.Close()
 		rc.Close()
 		if err != nil {
+			_ = os.Remove(dst)
 			writeErr(w, 500, err.Error())
+			return
+		}
+		if n > maxSkillFileBytes {
+			_ = os.Remove(dst)
+			writeErr(w, 400, "file too large: "+rel)
 			return
 		}
 		total += n
@@ -2134,31 +2186,31 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	p.APIKey = body.APIKey
 	p.CustomHeaders = body.CustomHeaders
 	p.ClearCustomHeaders = body.ClearCustomHeaders
+	var stored *db.LLMProfile
+	if p.ID != 0 {
+		var err error
+		stored, err = pg.ProfileByID(p.ID)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
 	if p.Format == "bedrock-gateway" {
 		if _, err := agent.ParseBedrockGatewayHeaders(p.CustomHeaders); err != nil {
 			writeErr(w, 400, err.Error())
 			return
 		}
-		if p.ID != 0 {
-			stored, err := pg.ProfileByID(p.ID)
-			if err != nil {
-				writeErr(w, 500, err.Error())
-				return
-			}
-			if stored != nil && !sameLLMEndpoint(p.Format, p.BaseURL, stored.Format, stored.BaseURL) {
-				if strings.TrimSpace(p.APIKey) == "" {
-					writeErr(w, 400, "enter the bearer token when changing the Bedrock gateway endpoint")
-					return
-				}
-				if p.CustomHeaders == "" {
-					p.ClearCustomHeaders = true
-				}
-			}
-		}
 	} else if p.CustomHeaders != "" {
 		writeErr(w, 400, "custom headers require the Bedrock gateway format")
 		return
 	} else {
+		p.ClearCustomHeaders = true
+	}
+	if msg := llmProfileEndpointChangeError(&p, stored); msg != "" {
+		writeErr(w, 400, msg)
+		return
+	}
+	if stored != nil && p.Format == "bedrock-gateway" && !sameLLMEndpoint(p.Format, p.BaseURL, stored.Format, stored.BaseURL) && p.CustomHeaders == "" {
 		p.ClearCustomHeaders = true
 	}
 	p.Streaming = body.Streaming == nil || *body.Streaming
@@ -2222,6 +2274,26 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	// engine's provider has to be rebuilt either way.
 	s.reapplyActiveProfile()
 	writeJSON(w, 200, map[string]any{"id": id})
+}
+
+// llmProfileEndpointChangeError enforces that changing a saved profile's format
+// or base_url without supplying a new API key cannot redirect stored
+// credentials to a different endpoint.
+func llmProfileEndpointChangeError(p, stored *db.LLMProfile) string {
+	if stored == nil || sameLLMEndpoint(p.Format, p.BaseURL, stored.Format, stored.BaseURL) {
+		return ""
+	}
+	switch p.Format {
+	case "bedrock-gateway":
+		if strings.TrimSpace(p.APIKey) == "" {
+			return "enter the bearer token when changing the Bedrock gateway endpoint"
+		}
+	case "openai", "anthropic", "openai-responses":
+		if stored.APIKey != "" && strings.TrimSpace(p.APIKey) == "" {
+			return "enter the API key when changing the LLM endpoint"
+		}
+	}
+	return ""
 }
 
 // pgGetLLMRetryPolicy returns the global retry policy (per-layer counts +

@@ -181,24 +181,73 @@ func OnResponse(req *Request, resp *Response) error {
 		}
 	})
 
-	t.Run("response_phase_req_headers_index_only_mutates_vm_copy", func(t *testing.T) {
-		src := `package hook
+	t.Run("response_phase_req_headers_and_body_mutation_forbidden", func(t *testing.T) {
+		cases := []struct {
+			name string
+			src  string
+		}{
+			{
+				name: "index_assign_headers",
+				src: `package hook
 func OnResponse(req *Request, resp *Response) error {
-	req.Headers["X-Vm-Only"] = []any{"1"}
-	resp.SetHeader("X-Seen", req.GetHeader("X-Vm-Only"))
+	req.Headers["X-Bad"] = []any{"1"}
 	return nil
-}`
-		prog, err := Compile("response", src)
-		if err != nil {
-			t.Fatal(err)
+}`,
+			},
+			{
+				name: "aliased_headers_assign",
+				src: `package hook
+func OnResponse(req *Request, resp *Response) error {
+	h := req.Headers
+	h["X-Bad"] = []any{"1"}
+	return nil
+}`,
+			},
+			{
+				name: "delete_headers",
+				src: `package hook
+func OnResponse(req *Request, resp *Response) error {
+	delete(req.Headers, "X-Orig")
+	return nil
+}`,
+			},
+			{
+				name: "index_assign_body",
+				src: `package hook
+func OnResponse(req *Request, resp *Response) error {
+	req.Body[0] = 65
+	return nil
+}`,
+			},
+			{
+				name: "sliced_body_assign",
+				src: `package hook
+func OnResponse(req *Request, resp *Response) error {
+	b := req.Body[1:]
+	b[0] = 65
+	return nil
+}`,
+			},
 		}
-		vmReq := &Request{Headers: map[string][]string{"X-Orig": {"keep"}}}
-		resp := &Response{Status: 200, Headers: map[string][]string{}}
-		if err := prog.RunResponse(context.Background(), vmReq, resp, RunOptions{}); err != nil {
-			t.Fatalf("RunResponse: %v", err)
-		}
-		if len(resp.Headers["X-Seen"]) != 1 || resp.Headers["X-Seen"][0] != "1" {
-			t.Fatalf("expected VM-local mutation visible inside hook, got %v", resp.Headers)
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				prog, err := Compile("response", tc.src)
+				if err != nil {
+					t.Fatal(err)
+				}
+				vmReq := &Request{
+					Headers: map[string][]string{"X-Orig": {"keep"}},
+					Body:    []byte("hello"),
+				}
+				resp := &Response{Status: 200, Headers: map[string][]string{}}
+				err = prog.RunResponse(context.Background(), vmReq, resp, RunOptions{})
+				if !errors.Is(err, ErrForbiddenMutation) {
+					t.Fatalf("err = %v, want ErrForbiddenMutation", err)
+				}
+				if string(vmReq.Body) != "hello" || len(vmReq.Headers["X-Orig"]) != 1 {
+					t.Fatalf("read-only request was mutated: headers=%v body=%q", vmReq.Headers, vmReq.Body)
+				}
+			})
 		}
 	})
 }
@@ -476,5 +525,218 @@ func OnRequest(req *Request) error {
 	}
 	if got := req.Headers["X-Eq"][0]; got != "FTFTT" {
 		t.Fatalf("X-Eq = %q, want FTFTT", got)
+	}
+}
+
+func TestTypedNilAndUncomparableEqualityAndBuiltinArity(t *testing.T) {
+	t.Run("typed_nil_and_uncomparable_no_panic", func(t *testing.T) {
+		src := `package hook
+func mark(b bool) string {
+	if b {
+		return "T"
+	}
+	return "F"
+}
+func OnRequest(req *Request) error {
+	var b []byte
+	var m map[string]any
+	nonEmpty := []byte("abc")
+	sameSlice := []byte("abc")
+	req.SetHeader("X-Nil", mark(b == nil)+mark(nil == b)+mark(m == nil)+mark(nonEmpty == nil)+mark(nonEmpty == sameSlice))
+	return nil
+}`
+		prog, err := Compile("request", src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := &Request{}
+		if err := prog.RunRequest(context.Background(), req, RunOptions{}); err != nil {
+			t.Fatalf("RunRequest: %v", err)
+		}
+		if got := req.Headers["X-Nil"][0]; got != "TTTFF" {
+			t.Fatalf("X-Nil = %q, want TTTFF", got)
+		}
+	})
+
+	for _, call := range []string{"int()", "int64()", "float64()", "byte()", "int(1, 2)"} {
+		t.Run("builtin_arity_"+call, func(t *testing.T) {
+			src := `package hook
+func OnRequest(req *Request) error {
+	_ = ` + call + `
+	return nil
+}`
+			prog, err := Compile("request", src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = prog.RunRequest(context.Background(), &Request{}, RunOptions{})
+			if err == nil {
+				t.Fatalf("expected error for %s", call)
+			}
+			var pe *PanicError
+			if errors.As(err, &pe) {
+				t.Fatalf("expected clean VM error for %s, got PanicError: %v", call, err)
+			}
+		})
+	}
+}
+
+func TestStdlibPreCheckAmplificationMemoryLimits(t *testing.T) {
+	cases := []struct {
+		name      string
+		src       string
+		maxMemory int64
+	}{
+		{
+			name: "strings_replaceall_amplification",
+			src: `package hook
+import "strings"
+func OnRequest(req *Request) error {
+	base := strings.Repeat("a", 8192)
+	big := strings.Repeat("B", 8192)
+	_ = strings.ReplaceAll(base, "a", big)
+	return nil
+}`,
+			maxMemory: 64 << 10,
+		},
+		{
+			name: "bytes_replaceall_amplification",
+			src: `package hook
+import "bytes"
+func OnRequest(req *Request) error {
+	base := bytes.Repeat([]byte("a"), 8192)
+	big := bytes.Repeat([]byte("B"), 8192)
+	_ = bytes.ReplaceAll(base, []byte("a"), big)
+	return nil
+}`,
+			maxMemory: 64 << 10,
+		},
+		{
+			name: "strings_split_amplification",
+			src: `package hook
+import "strings"
+func OnRequest(req *Request) error {
+	base := strings.Repeat(",", 16384)
+	_ = strings.Split(base, ",")
+	return nil
+}`,
+			maxMemory: 64 << 10,
+		},
+		{
+			name: "regexp_replaceall_amplification",
+			src: `package hook
+import (
+	"regexp"
+	"strings"
+)
+func OnRequest(req *Request) error {
+	base := strings.Repeat("a", 4096)
+	repl := strings.Repeat("$0", 200)
+	_ = regexp.ReplaceAllString("a+", base, repl)
+	return nil
+}`,
+			maxMemory: 128 << 10,
+		},
+		{
+			name: "json_marshal_dag_amplification",
+			src: `package hook
+import (
+	"encoding/json"
+	"strings"
+)
+func OnRequest(req *Request) error {
+	s := strings.Repeat("X", 256)
+	var a any = []any{s, s}
+	for i := 0; i < 20; i++ {
+		a = []any{a, a}
+	}
+	_, err := json.Marshal(a)
+	return err
+}`,
+			maxMemory: 64 << 10,
+		},
+		{
+			name: "json_marshal_cyclic_map",
+			src: `package hook
+import "encoding/json"
+func OnRequest(req *Request) error {
+	m := map[string]any{}
+	m["self"] = m
+	_, err := json.Marshal(m)
+	return err
+}`,
+			maxMemory: 64 << 10,
+		},
+		{
+			name: "url_query_escape_amplification",
+			src: `package hook
+import (
+	"net/url"
+	"strings"
+)
+func OnRequest(req *Request) error {
+	s := strings.Repeat("/", 30000)
+	_ = url.QueryEscape(s)
+	return nil
+}`,
+			maxMemory: 64 << 10,
+		},
+		{
+			name: "url_encode_query_amplification",
+			src: `package hook
+import (
+	"net/url"
+	"strings"
+)
+func OnRequest(req *Request) error {
+	k := strings.Repeat("/", 4000)
+	q, _ := url.ParseQuery("")
+	vals := make([]any, 20)
+	for i := 0; i < 20; i++ {
+		vals[i] = k
+	}
+	q[k] = vals
+	_ = url.EncodeQuery(q)
+	return nil
+}`,
+			maxMemory: 64 << 10,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prog, err := Compile("request", tc.src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			err = prog.RunRequest(context.Background(), &Request{}, RunOptions{MaxMemory: tc.maxMemory})
+			if !errors.Is(err, ErrMemoryLimit) {
+				t.Fatalf("err = %v, want ErrMemoryLimit", err)
+			}
+			if d := time.Since(start); d > time.Second {
+				t.Fatalf("amplification guard took too long: %s", d)
+			}
+		})
+	}
+}
+
+func TestBoundedRegexpReplaceAllStringSemantics(t *testing.T) {
+	src := `package hook
+import "regexp"
+func OnRequest(req *Request) error {
+	out := regexp.ReplaceAllString("(?P<k>[a-z]+)=([0-9]+)", "a=1 b=2", "${k}:$2:$$")
+	req.SetHeader("X-Out", out)
+	return nil
+}`
+	prog, err := Compile("request", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &Request{}
+	if err := prog.RunRequest(context.Background(), req, RunOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := req.Headers["X-Out"][0]; got != "a:1:$ b:2:$" {
+		t.Fatalf("X-Out = %q, want %q", got, "a:1:$ b:2:$")
 	}
 }

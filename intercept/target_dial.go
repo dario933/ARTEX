@@ -343,7 +343,7 @@ func (i *Interceptor) resolveTargetUDP4(ctx context.Context, scope TargetScope, 
 		return nil, blocked(res)
 	}
 	switch ct := c.checked[0]; ct.cover {
-	case coverDerived, coverNameOnly:
+	case coverDerived:
 		return resolvePlainUDP4(ctx, addr)
 	default:
 		return firstIPv4UDPAddr(ct.ips, t.Port)

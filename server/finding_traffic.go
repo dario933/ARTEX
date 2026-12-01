@@ -292,24 +292,25 @@ func (s *Server) getFindingTrafficDetail(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	store := s.evidenceStore()
-	var result any
-	err = store.WithBinding(r.Context(), id, bid, func(b db.FindingTrafficBinding) error {
-		req, err := readEvidencePreview(store, b.Snapshot, "request", 0, 8192)
-		if err != nil {
-			return err
-		}
-		resp, err := readEvidencePreview(store, b.Snapshot, "response", 0, 8192)
-		if err != nil {
-			return err
-		}
-		result = map[string]any{"binding": b, "request": req, "response": resp}
-		return nil
-	})
+	// Resolve the binding under the evidence lock, then read previews without it:
+	// reading/verifying evidence blobs is O(body size) and must not hold the
+	// global evidence advisory lock.
+	b, err := store.Binding(r.Context(), id, bid)
 	if err != nil {
 		evidenceError(w, err)
 		return
 	}
-	writeJSON(w, 200, result)
+	req, err := readEvidencePreview(store, b.Snapshot, "request", 0, 8192)
+	if err != nil {
+		evidenceError(w, err)
+		return
+	}
+	resp, err := readEvidencePreview(store, b.Snapshot, "response", 0, 8192)
+	if err != nil {
+		evidenceError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"binding": b, "request": req, "response": resp})
 }
 
 func (s *Server) getFindingTrafficBody(w http.ResponseWriter, r *http.Request) {

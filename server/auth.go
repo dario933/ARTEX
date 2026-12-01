@@ -299,7 +299,7 @@ func cookieAuthenticated(r *http.Request) bool {
 // page of this server: Sec-Fetch-Site is same-origin, or Origin names the
 // scheme, host and port the request was sent to. Scripts can set neither
 // header. A request that carries neither is not same-origin.
-func sameOrigin(r *http.Request) bool {
+func (s *Server) sameOrigin(r *http.Request) bool {
 	if r.Header.Get("Sec-Fetch-Site") == "same-origin" {
 		return true
 	}
@@ -308,7 +308,7 @@ func sameOrigin(r *http.Request) bool {
 		return false
 	}
 	scheme := "http"
-	if r.TLS != nil {
+	if s.isHTTPS(r) {
 		scheme = "https"
 	}
 	return o.Scheme == scheme && hostWithPort(o.Host, scheme) == hostWithPort(r.Host, scheme)
@@ -329,14 +329,15 @@ func hostWithPort(host, scheme string) string {
 }
 
 // requireAuth wraps h with JWT validation.
-// /api/auth/*, /api/health and /api/ready are exempt.
+// /api/auth/status, /api/auth/init, /api/auth/login, /api/health and /api/ready
+// are exempt.
 // A state-changing request whose session is the cookie must be same-origin
 // (see sameOrigin), so that a foreign page cannot act with the operator's
 // session. Requests that carry a bearer token, and GET and HEAD, are not checked.
 func (s *Server) requireAuth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if strings.HasPrefix(p, "/api/auth/") || p == "/api/health" || p == "/api/ready" {
+		if p == "/api/auth/status" || p == "/api/auth/init" || p == "/api/auth/login" || p == "/api/health" || p == "/api/ready" {
 			h.ServeHTTP(w, r)
 			return
 		}
@@ -351,7 +352,7 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 		}
 		switch r.Method {
 		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
-			if cookieAuthenticated(r) && !sameOrigin(r) {
+			if cookieAuthenticated(r) && !s.sameOrigin(r) {
 				writeErr(w, 403, "cross-origin request refused: a cookie session can change state only from the console's own origin; send the token as Authorization: Bearer instead")
 				return
 			}
@@ -532,16 +533,20 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"token": tok})
 }
 
-// POST /api/auth/change-password — changes the admin password. Requires a valid
-// token (this route is under /api/auth/* which requireAuth exempts, so the token
-// is validated here) AND the current password.
+// POST /api/auth/change-password — changes the admin password. Protected by
+// requireAuth (with defense-in-depth token and same-origin CSRF checks here)
+// AND requires the current password.
 func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
-	}
 	if !s.sessionOK(extractToken(r)) {
 		writeErr(w, 401, "Unauthorized")
+		return
+	}
+	if cookieAuthenticated(r) && !s.sameOrigin(r) {
+		writeErr(w, 403, "cross-origin request refused: a cookie session can change state only from the console's own origin; send the token as Authorization: Bearer instead")
+		return
+	}
+	pg := s.pg(w)
+	if pg == nil {
 		return
 	}
 	if wait := s.passwordChangeWait(r); wait > 0 {

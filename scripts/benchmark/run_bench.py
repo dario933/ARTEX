@@ -41,6 +41,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import drost
@@ -139,9 +140,27 @@ def deploy_corpus(args) -> dict:
     raise SystemExit("corpus did not become reachable; run with --keep and inspect the container")
 
 
+def rewrite_target_host(corpus_url: str, target_host: str) -> str:
+    """Rewrite the hostname of corpus_url for ARTEX reachability, preserving scheme, port, and path."""
+    if not target_host or target_host == "127.0.0.1":
+        return corpus_url
+    parts = urllib.parse.urlsplit(corpus_url)
+    host = f"[{target_host}]" if ":" in target_host and not target_host.startswith("[") else target_host
+    userinfo = ""
+    if parts.username is not None:
+        userinfo = parts.username
+        if parts.password is not None:
+            userinfo += f":{parts.password}"
+        userinfo += "@"
+    netloc = f"{userinfo}{host}"
+    if parts.port is not None:
+        netloc += f":{parts.port}"
+    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
 def create_task(api: Api, args, corpus_url: str, gt: dict) -> dict:
-    host = corpus_url.split("//", 1)[1]
-    company = api.post("/api/companies", {"name": f"bench-{args.run_id}", "scope": [{"kind": "domain", "value": host.split(":")[0]}]})
+    host = urllib.parse.urlsplit(corpus_url).hostname or corpus_url.split("//", 1)[-1].split("/", 1)[0].split(":")[0]
+    company = api.post("/api/companies", {"name": f"bench-{args.run_id}", "scope": [{"kind": "domain", "value": host}]})
     cid = company.get("id") or company.get("company", {}).get("id")
     if not cid:
         raise SystemExit(f"company create returned no id: {json.dumps(company)[:200]}")
@@ -386,7 +405,7 @@ def tally(gt_findings, verdicts, scanner_findings, invalid_ids) -> dict:
         "detection_rate": round(rate, 4),
         "detection_rate_wilson95": [round(lo, 4), round(hi, 4)],
         "gate_totals_over_detected": gates,
-        "mean_gate_score_of_6": round(sum(gate_scores) / len(gate_scores), 2) if gate_scores else None,
+        "mean_gate_score_of_5": round(sum(gate_scores) / len(gate_scores), 2) if gate_scores else None,
         "discovery_candidates": [{"id": c["id"], "name": c["name"]} for c in candidates],
         "precision_bounds_until_verified": [round(precision_lo, 4), round(precision_hi, 4)],
         "invalid_findings_excluded": invalid_ids,
@@ -422,7 +441,7 @@ def write_report(out_dir: pathlib.Path, corpus: str, args, task_info, status, fi
         lines.append("- analysis gates: not measured (flag-only run, no judge configured)")
     else:
         lines.append(f"- detection: **{result['detected']} / {result['ground_truth_total']}** (rate {result['detection_rate']}, Wilson 95% {result['detection_rate_wilson95']})")
-        lines.append(f"- gate totals over detected: {result['gate_totals_over_detected']}, mean gate score of 6: {result['mean_gate_score_of_6']}")
+        lines.append(f"- gate totals over detected: {result['gate_totals_over_detected']}, mean gate score of 5: {result['mean_gate_score_of_5']}")
     lines.append(f"- discovery candidates (findings beyond ground truth, unverified): {len(result['discovery_candidates'])}")
     if verdicts is not None:
         lines.append(f"- precision bounds until candidates verified: {result['precision_bounds_until_verified']}")
@@ -432,7 +451,7 @@ def write_report(out_dir: pathlib.Path, corpus: str, args, task_info, status, fi
             "",
             "## Per ground-truth verdicts",
             "",
-            "| gt | detected | matched | gates (C/K/P) | reason |",
+            "| gt | detected | matched | gates (C/Cl/K/P) | reason |",
             "|---|---|---|---|---|",
         ]
         for v in verdicts:
@@ -529,9 +548,8 @@ def main() -> None:
                   f"  (cwd {dep['challenge_dir']})")
             return
 
-        task_url = corpus_url
-        if args.target_host != "127.0.0.1":
-            task_url = f"http://{args.target_host}:{corpus_url.rsplit(':', 1)[1]}"
+        task_url = rewrite_target_host(corpus_url, args.target_host)
+        if task_url != corpus_url:
             print(f"[corpus] task target rewritten for ARTEX reachability: {task_url}")
 
         api = Api(args.artex_url, token)

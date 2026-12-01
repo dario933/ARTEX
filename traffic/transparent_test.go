@@ -100,7 +100,8 @@ func TestIsSelfRedirect(t *testing.T) {
 		want  bool
 	}{
 		{"exact_self_loop", net.IPv4(127, 0, 0, 1), 1081, localLoopback, true},
-		{"wildcard_same_port", net.IPv4(198, 51, 100, 9), 1081, localAny, true},
+		{"wildcard_loopback_same_port", net.IPv4(127, 0, 0, 1), 1081, localAny, true},
+		{"wildcard_remote_same_port", net.IPv4(198, 51, 100, 9), 1081, localAny, false},
 		{"different_port", net.IPv4(127, 0, 0, 1), 8080, localLoopback, false},
 		{"different_loopback_ip_same_port", net.IPv4(127, 0, 0, 2), 1081, localLoopback, false},
 		{"wildcard_different_port", net.IPv4(198, 51, 100, 9), 443, localAny, false},
@@ -576,4 +577,40 @@ func TestTransparentTCPByteCapsTruncationBlobSpillAndConcurrency(t *testing.T) {
 		t.Fatalf("want 3 recorded streams (1 big + 2 concurrent), got %d", len(all))
 	}
 	_ = strconv.Itoa(len(all))
+}
+
+func TestStartTransparentTCPConcurrentDuplicateAndCloseNoRace(t *testing.T) {
+	tr, err := Open(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := TransparentTCPConfig{
+		Addr:    "127.0.0.1:0",
+		origDst: func(net.Conn) (net.IP, int, error) { return net.IPv4(127, 0, 0, 1), 80, nil },
+	}
+	if _, err := tr.StartTransparentTCP(cfg); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = tr.StartTransparentTCP(cfg)
+	}()
+	go func() {
+		defer wg.Done()
+		_ = tr.Close()
+	}()
+	wg.Wait()
+}
+
+func TestTransparentTCPDefaultDialerEnforcesPinnedGate(t *testing.T) {
+	cfg := TransparentTCPConfig{}.withDefaults()
+	ctx := intercept.WithTargetScope(context.Background(), intercept.TargetScope{
+		TaskID:  "99",
+		Enabled: func() bool { return true },
+	})
+	if _, err := cfg.DialContext(ctx, "tcp4", "203.0.113.10:80"); err == nil {
+		t.Fatal("expected default transparent dialer to fail closed when target gate is enabled without interceptor")
+	}
 }

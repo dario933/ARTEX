@@ -393,3 +393,47 @@ func TestRecordFactDefaultsToRunningIntent(t *testing.T) {
 		t.Fatalf("planner fact must not be linked to a worker intent: %v", yielded)
 	}
 }
+
+// JSON Schema regex engines (notably vLLM/xgrammar) reject raw control
+// characters such as '\n' inside character classes. Every "pattern" string in
+// BuiltinToolSeeds() must use regex escape sequences instead of raw control
+// bytes, and must compile as a valid regular expression.
+func TestBuiltinToolSeedPatternsHaveNoRawControlWhitespace(t *testing.T) {
+	const rawControlWS = "\n\r\t\v\f"
+	var walk func(toolKey, path string, v any)
+	foundPatterns := 0
+	walk = func(toolKey, path string, v any) {
+		switch node := v.(type) {
+		case map[string]any:
+			for k, child := range node {
+				nextPath := path + "." + k
+				if k == "pattern" {
+					s, ok := child.(string)
+					if !ok {
+						t.Errorf("%s %s: non-string pattern %T", toolKey, nextPath, child)
+						continue
+					}
+					foundPatterns++
+					if idx := strings.IndexAny(s, rawControlWS); idx >= 0 {
+						t.Errorf("%s %s: pattern %q contains raw control whitespace byte 0x%02x", toolKey, nextPath, s, s[idx])
+					}
+					if _, err := regexp.Compile(s); err != nil {
+						t.Errorf("%s %s: invalid regexp %q: %v", toolKey, nextPath, s, err)
+					}
+					continue
+				}
+				walk(toolKey, nextPath, child)
+			}
+		case []any:
+			for i, child := range node {
+				walk(toolKey, path+"["+strconv.Itoa(i)+"]", child)
+			}
+		}
+	}
+	for _, seed := range BuiltinToolSeeds() {
+		walk(seed.Key, "schema", seed.Schema)
+	}
+	if foundPatterns == 0 {
+		t.Fatal("expected at least one schema pattern in BuiltinToolSeeds()")
+	}
+}

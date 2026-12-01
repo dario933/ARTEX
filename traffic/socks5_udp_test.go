@@ -53,7 +53,7 @@ func startUDPEchoServer(t *testing.T, addr string) (*net.UDPConn, *atomic.Int32)
 
 func socks5UDPAssociate(t *testing.T, proxyAddr string, useAuth bool, atyp byte, dstHost string, dstPort int) (net.Conn, *net.UDPAddr, byte) {
 	t.Helper()
-	c, err := net.DialTimeout("tcp4", proxyAddr, 2*time.Second)
+	c, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
 	if err != nil {
 		t.Fatalf("dial socks5 %s: %v", proxyAddr, err)
 	}
@@ -746,4 +746,68 @@ func TestSOCKS5UDPAssociationBoundsAndBlobSpill(t *testing.T) {
 			t.Fatal("expected UDP association to close when UDPMaxBytes exceeded")
 		}
 	})
+}
+
+func TestSOCKS5UDPAssociateIPv6LoopbackPinsTo127001(t *testing.T) {
+	// Skip if IPv6 loopback is unavailable in the test environment.
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	_ = ln.Close()
+
+	prev := egress.CurrentProfile()
+	t.Cleanup(func() { egress.SetProfile(prev) })
+	egress.SetProfile(egress.Profile{Name: "off"})
+
+	echo, _ := startUDPEchoServer(t, "127.0.0.1:0")
+	echoAddr := echo.LocalAddr().(*net.UDPAddr)
+
+	tr, err := Open(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+
+	proxyAddr, err := tr.StartSOCKS5(SOCKS5Config{
+		Addr:      "[::1]:0",
+		EnableUDP: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctrl, relayAddr, rep := socks5UDPAssociate(t, proxyAddr, false, socks5AtypIPv4, "0.0.0.0", 0)
+	if rep != socks5RepSuccess {
+		t.Fatalf("rep = 0x%02x, want success", rep)
+	}
+	defer ctrl.Close()
+
+	// Sending from 127.0.0.2 must be ignored because ::1 pinned expectedClientIP to 127.0.0.1.
+	if cliOther, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 0}); err == nil {
+		defer cliOther.Close()
+		_, _ = cliOther.WriteToUDP(makeClientUDPPacketIPv4(echoAddr.IP, echoAddr.Port, 0x00, []byte("spoof")), relayAddr)
+		_ = cliOther.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		buf := make([]byte, 256)
+		if _, _, rerr := cliOther.ReadFromUDP(buf); rerr == nil {
+			t.Fatal("expected datagram from 127.0.0.2 to be rejected when ::1 client pinned to 127.0.0.1")
+		}
+	}
+
+	// Sending from 127.0.0.1 succeeds.
+	cli127, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli127.Close()
+	_, _ = cli127.WriteToUDP(makeClientUDPPacketIPv4(echoAddr.IP, echoAddr.Port, 0x00, []byte("ok-v6-ctrl")), relayAddr)
+	_ = cli127.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 512)
+	n, _, err := cli127.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("expected 127.0.0.1 datagram reply: %v", err)
+	}
+	if !bytes.Contains(buf[:n], []byte("ok-v6-ctrl")) {
+		t.Fatalf("unexpected reply: %q", buf[:n])
+	}
 }

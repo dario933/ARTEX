@@ -828,8 +828,11 @@ RUN chmod +x /app/artex /app/start.sh && mkdir -p -m 0700 /app/keys \
 # when the container runs without docker-compose.yml's no-new-privileges.
 RUN find / -xdev -perm /6000 -type f -exec chmod a-s {} +
 COPY skills/ /app/skills/
+RUN rm -f /tmp/bbot-dry.log /tmp/ids.py
 # persistence points: data/ (traffic index, task files, transcripts) and keys/ (jwt.key, secret.key, via ARTEX_JWT_KEY_DIR)
 VOLUME ["/app/data", "/app/keys"]
 EXPOSE 8787 8788
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD p="${ARTEX_PORT:-}"; if [ -z "$p" ]; then a=$(tr '\0' '\n' < /proc/1/cmdline | awk '/^-addr=/{sub(/^-addr=/,""); print; exit} /^-addr$/{getline; print; exit}'); p="${a##*:}"; fi; curl -fsS "http://127.0.0.1:${p:-8787}/api/health" >/dev/null || exit 1
 ENTRYPOINT ["/app/start.sh"]
 CMD ["-addr", ":8787", "-proxy", ":8788"]

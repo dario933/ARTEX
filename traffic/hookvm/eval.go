@@ -7,6 +7,7 @@ import (
 	"go/ast"
 	"go/token"
 	"net/http"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -91,6 +92,7 @@ type vm struct {
 	memUsed  int64
 	memLimit int64
 	depth    int
+	roReq    *Request
 }
 
 func (e *vm) fail(err error)           { panic(vmErr{err: err}) }
@@ -107,12 +109,30 @@ func (e *vm) step() {
 }
 
 func (e *vm) alloc(n int64) {
-	if n > 0 && (n > e.memLimit || e.memUsed+n > e.memLimit) {
+	if n > 0 && n > e.memLimit-e.memUsed {
 		e.fail(ErrMemoryLimit)
 	}
 	if n > 0 {
 		e.memUsed += n
 	}
+}
+
+func (e *vm) isReadOnlyHeaders(m map[string][]string) bool {
+	if e.roReq == nil || e.roReq.Headers == nil || m == nil {
+		return false
+	}
+	return reflect.ValueOf(m).Pointer() == reflect.ValueOf(e.roReq.Headers).Pointer()
+}
+
+func (e *vm) isReadOnlyBody(b []byte) bool {
+	if e.roReq == nil || cap(e.roReq.Body) == 0 || cap(b) == 0 {
+		return false
+	}
+	roStart := reflect.ValueOf(e.roReq.Body).Pointer()
+	roEnd := roStart + uintptr(cap(e.roReq.Body))
+	bStart := reflect.ValueOf(b).Pointer()
+	bEnd := bStart + uintptr(cap(b))
+	return roStart < bEnd && bStart < roEnd
 }
 
 func (p *Program) run(ctx context.Context, opts RunOptions, args []any) (retErr error) {
@@ -135,7 +155,14 @@ func (p *Program) run(ctx context.Context, opts RunOptions, args []any) (retErr 
 			retErr = &PanicError{Value: r}
 		}
 	}()
-	v := (&vm{ctx: ctx, prog: p, maxSteps: maxSteps, memLimit: memLimit}).callFunc(p.entry, args)
+	var roReq *Request
+	for _, a := range args {
+		if r, ok := a.(*Request); ok && r.readOnly {
+			roReq = r
+			break
+		}
+	}
+	v := (&vm{ctx: ctx, prog: p, maxSteps: maxSteps, memLimit: memLimit, roReq: roReq}).callFunc(p.entry, args)
 	if v == nil {
 		return nil
 	}
@@ -510,10 +537,16 @@ func (e *vm) setIndex(col, key, val any) {
 		e.alloc(int64(len(k)) + 32)
 		c[k] = val
 	case map[string][]string:
+		if e.isReadOnlyHeaders(c) {
+			e.failf("%w: request is read-only in response phase", ErrForbiddenMutation)
+		}
 		k, vs := e.str(key), e.strSlice(val)
 		e.alloc(int64(len(k)) + int64(len(vs))*16)
 		c[k] = vs
 	case []byte:
+		if e.isReadOnlyBody(c) {
+			e.failf("%w: request is read-only in response phase", ErrForbiddenMutation)
+		}
 		c[checkIdx(e.int(key), len(c))] = byte(e.int(val))
 	case []any:
 		c[checkIdx(e.int(key), len(c))] = val
@@ -856,6 +889,9 @@ func (e *vm) callBuiltin(name string, args []any) any {
 				return nil
 			}
 			if m, ok := args[0].(map[string][]string); ok {
+				if e.isReadOnlyHeaders(m) {
+					e.failf("%w: request is read-only in response phase", ErrForbiddenMutation)
+				}
 				delete(m, k)
 				return nil
 			}
@@ -873,10 +909,19 @@ func (e *vm) callBuiltin(name string, args []any) any {
 			}
 		}
 	case "int", "int64":
+		if len(args) != 1 {
+			e.failf("%s expects 1 arg", name)
+		}
 		return e.int(args[0])
 	case "float64":
+		if len(args) != 1 {
+			e.failf("%s expects 1 arg", name)
+		}
 		return e.float(args[0])
 	case "byte":
+		if len(args) != 1 {
+			e.failf("%s expects 1 arg", name)
+		}
 		return int64(byte(e.int(args[0])))
 	case "panic":
 		if len(args) == 1 {
@@ -1083,9 +1128,21 @@ func valueLen(v any) int {
 	return 0
 }
 
+func isNilValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Slice, reflect.Map, reflect.Ptr, reflect.Interface, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	}
+	return false
+}
+
 func valuesEqual(a, b any) bool {
-	if a == nil || b == nil {
-		return a == b
+	if isNilValue(a) || isNilValue(b) {
+		return isNilValue(a) && isNilValue(b)
 	}
 	if isFloat(a) || isFloat(b) {
 		af, aok := toFloat(a)
@@ -1096,6 +1153,10 @@ func valuesEqual(a, b any) bool {
 		if bn, ok := toInt(b); ok {
 			return an == bn
 		}
+	}
+	ra, rb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if !ra.Type().Comparable() || !rb.Type().Comparable() {
+		return false
 	}
 	return a == b
 }

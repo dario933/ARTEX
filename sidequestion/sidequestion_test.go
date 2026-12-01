@@ -119,8 +119,58 @@ func TestSnapshotExcludesPartialStreamAndSelectsPoolMember(t *testing.T) {
 	for range deps.CallModel(ctx, fixture()) {
 		break
 	}
-	if len(snapshots) != count+2 || len(snapshots[len(snapshots)-1].Request.Messages) != len(fixture().Messages) {
-		t.Fatal("consumer stop published partial reply")
+	if len(snapshots) != count+1 || len(snapshots[len(snapshots)-1].Request.Messages) != len(fixture().Messages) || snapshots[len(snapshots)-1].Model.Model != "selected" {
+		t.Fatalf("consumer stop published partial reply or failed model: count=%d->%d last=%+v", count, len(snapshots), snapshots[len(snapshots)-1])
+	}
+}
+
+// Regression test for Bug 9: once a valid snapshot has been published, a stream
+// attempt that immediately fails before yielding any event must not overwrite
+// the published snapshot's model.
+func TestImmediateStreamFailureDoesNotOverwritePublishedSnapshotModel(t *testing.T) {
+	var snapshots []Snapshot
+	good := Bind(fakeProvider{stream: func(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+		return func(y func(llm.StreamEvent, error) bool) {
+			if !y(llm.StreamEvent{Type: llm.SETextDelta, Text: "ok"}, nil) {
+				return
+			}
+			y(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+		}
+	}}, Model{Model: "good-model"})
+	broken := Bind(fakeProvider{stream: func(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+		return func(y func(llm.StreamEvent, error) bool) {
+			y(llm.StreamEvent{}, errors.New("status 401: invalid key"))
+		}
+	}}, Model{Model: "broken-model"})
+
+	ctx, goodDeps := Attach(WithPublisher(t.Context(), func(s Snapshot) { snapshots = append(snapshots, s) }), Parent{ConversationID: 9}, harness.QueryDeps{}, good)
+	for _, err := range goodDeps.CallModel(ctx, fixture()) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	beforeCount := len(snapshots)
+	if beforeCount == 0 || snapshots[beforeCount-1].Model.Model != "good-model" {
+		t.Fatalf("expected good-model snapshot, got %+v", snapshots)
+	}
+	// Run a failing attempt under the same Capture (e.g. a later turn or failed
+	// failover probe on a broken model).
+	capVal := ctx.Value(captureKey{})
+	attemptCtx := context.WithValue(ctx, attemptKey{}, capVal)
+	var sawErr error
+	for _, err := range broken.Stream(attemptCtx, fixture()) {
+		if err != nil {
+			sawErr = err
+		}
+	}
+	if sawErr == nil {
+		t.Fatal("expected broken provider error")
+	}
+	if len(snapshots) != beforeCount {
+		t.Fatalf("immediate failure overwrote published snapshot: %d -> %d (%+v)", beforeCount, len(snapshots), snapshots[len(snapshots)-1].Model)
+	}
+	if snapshots[len(snapshots)-1].Model.Model != "good-model" {
+		t.Fatalf("published snapshot model = %q, want good-model", snapshots[len(snapshots)-1].Model.Model)
 	}
 }
 

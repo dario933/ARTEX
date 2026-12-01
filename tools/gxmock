@@ -69,6 +69,7 @@ class Handler(BaseHTTPRequestHandler):
             self._reply(200, {"status": "ok", "marker": MARKER, "path": p})
 
     def do_HEAD(self):
+        self._debug()
         self._reply(200, {"status": "ok", "marker": MARKER})
 
     def log_message(self, fmt, *args):  # quiet
@@ -76,7 +77,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else PORT
+    try:
+        port = int(sys.argv[1]) if len(sys.argv) > 1 else PORT
+    except ValueError:
+        print("gxmock: invalid port %r (must be an integer)" % sys.argv[1],
+              file=sys.stderr)
+        return 2
     bind = sys.argv[2] if len(sys.argv) > 2 else BIND
     # self-checks even though the wrapper gates both: refuse BEFORE binding.
     # A hang here means serving instead of refusing (the 2026-11-29 build hang).
@@ -84,8 +90,8 @@ def main():
         print("gxmock: refusing port %d: only serves %d" % (port, PORT),
               file=sys.stderr)
         return 2
-    if bind not in ("127.0.0.1", "localhost", "::1"):
-        print("gxmock: refused to bind non-loopback %r (loopback only)" % bind,
+    if bind != BIND:
+        print("gxmock: refused to bind non-loopback %r (IPv4 loopback %s only)" % (bind, BIND),
               file=sys.stderr)
         return 2
     faulthandler.enable(file=sys.stderr, all_threads=True)  # any crash -> stderr (the log)

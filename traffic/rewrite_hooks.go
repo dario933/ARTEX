@@ -339,18 +339,20 @@ func (s *HookSet) runOne(h *compiledHook, phase rewrite.Phase, req rewrite.Reque
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
+	initPath := req.URL.EscapedPath()
+	if initPath == "" {
+		initPath = "/"
+	}
+	initRawQuery := req.URL.RawQuery
 	vmReq := &hookvm.Request{
 		Scheme:   req.URL.Scheme,
 		Host:     req.URL.Hostname(),
 		Port:     req.URL.Port(),
 		Method:   req.Method,
-		Path:     req.URL.Path,
-		RawQuery: req.URL.RawQuery,
+		Path:     initPath,
+		RawQuery: initRawQuery,
 		Headers:  cloneHeaderMap(req.Header),
 		Body:     append([]byte(nil), req.Body...),
-	}
-	if vmReq.Path == "" {
-		vmReq.Path = "/"
 	}
 	opts := hookvm.RunOptions{MaxSteps: s.maxSteps, MaxMemory: s.maxMemory}
 
@@ -358,7 +360,7 @@ func (s *HookSet) runOne(h *compiledHook, phase rewrite.Phase, req rewrite.Reque
 		if err := h.prog.RunRequest(ctx, vmReq, opts); err != nil {
 			return req, resp, nil, classifyHookErr(err)
 		}
-		return s.commitRequest(h, req, resp, vmReq, tainted)
+		return s.commitRequest(h, req, resp, vmReq, initPath, initRawQuery, tainted)
 	}
 
 	vmResp := &hookvm.Response{
@@ -372,7 +374,7 @@ func (s *HookSet) runOne(h *compiledHook, phase rewrite.Phase, req rewrite.Reque
 	return s.commitResponse(h, req, resp, vmResp, tainted)
 }
 
-func (s *HookSet) commitRequest(h *compiledHook, origReq rewrite.Request, origResp rewrite.Response, vmReq *hookvm.Request, tainted map[string]bool) (rewrite.Request, rewrite.Response, []rewrite.TraceLine, string) {
+func (s *HookSet) commitRequest(h *compiledHook, origReq rewrite.Request, origResp rewrite.Response, vmReq *hookvm.Request, initPath, initRawQuery string, tainted map[string]bool) (rewrite.Request, rewrite.Response, []rewrite.TraceLine, string) {
 	nextReq := origReq
 	nextReq.Header = origReq.Header.Clone()
 	if nextReq.Header == nil {
@@ -393,20 +395,22 @@ func (s *HookSet) commitRequest(h *compiledHook, origReq rewrite.Request, origRe
 	}
 
 	// 2. Path & RawQuery (never Scheme/Host/Port)
-	origURI := origReq.URL.RequestURI()
-	wantURI := vmReq.Path
-	if vmReq.RawQuery != "" {
-		wantURI += "?" + vmReq.RawQuery
-	}
-	if wantURI != origURI {
+	if vmReq.Path != initPath || vmReq.RawQuery != initRawQuery {
+		origURI := origReq.URL.RequestURI()
+		wantURI := vmReq.Path
+		if vmReq.RawQuery != "" {
+			wantURI += "?" + vmReq.RawQuery
+		}
 		u, ok := rewrite.ParsePathQuery(wantURI)
 		if !ok {
 			return origReq, origResp, nil, rewrite.ErrClassInvalidURL
 		}
 		cp := *origReq.URL
-		cp.Path, cp.RawPath, cp.RawQuery = u.Path, u.RawPath, u.RawQuery
+		cp.Path, cp.RawPath, cp.RawQuery, cp.ForceQuery = u.Path, u.RawPath, u.RawQuery, u.ForceQuery
 		nextReq.URL = &cp
-		emit("url", []byte(origURI), []byte(cp.RequestURI()))
+		if afterURI := cp.RequestURI(); afterURI != origURI {
+			emit("url", []byte(origURI), []byte(afterURI))
+		}
 	}
 
 	// 3. Headers (diffed & validated atomically)

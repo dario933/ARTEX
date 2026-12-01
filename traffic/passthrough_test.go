@@ -85,4 +85,13 @@ func TestPassthroughMarkExpires(t *testing.T) {
 	if !tr.tunneling(host) {
 		t.Fatal("fresh passthrough mark should tunnel")
 	}
+	if !tr.tunneling("EXPIRED.EXAMPLE") {
+		t.Fatal("tunneling should match host case-insensitively")
+	}
+	if got := hostOnly("Example.COM:443"); got != "example.com" {
+		t.Fatalf("hostOnly = %q, want example.com", got)
+	}
+	if got := hostOnly("Example.COM"); got != "example.com" {
+		t.Fatalf("hostOnly(bare) = %q, want example.com", got)
+	}
 }

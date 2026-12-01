@@ -75,10 +75,12 @@ image ships no config and no data — an un-started image serves nothing.
 ### 1. Start the engagement (always loopback config)
 
 ```
-phishctl start --data /opt/gophish-data/<engagement-id>
+export PHISHCTL_DATA=/opt/gophish-data/<engagement-id>   # or "$HOME/gophish-data/<engagement-id>" for non-root
+phishctl start --data "$PHISHCTL_DATA"
 ```
 
 - Writes a fresh SQLite DB and random admin token under the engagement dir.
+- Keep `PHISHCTL_DATA` exported so subsequent `phishctl` subcommands read the same engagement directory.
 - Admin + phish servers on `127.0.0.1` only.
 - `phishctl status` must report the campaign summary before proceeding.
 
@@ -87,9 +89,9 @@ phishctl start --data /opt/gophish-data/<engagement-id>
 ```
 phishctl smtp-add --name drill-smtp --host 127.0.0.1:2525 --from drill@<internal-domain>
 phishctl api POST /api/templates/ '{"name":"drill-t","subject":"…","text":"…","html":"…"}'
-phishctl api POST /api/pages/     '{"name":"drill-p","url":"http://127.0.0.1:8443/"}'
+phishctl api POST /api/pages/     '{"name":"drill-p","html":"<html><body>drill</body></html>","redirect_url":""}'
 phishctl api POST /api/groups/    '{"name":"drill-g","targets":[{"email":"user@<internal-domain>",…}]}'
-phishctl campaign-create /path/to/campaign.json   # {"template":{…},"page":{…},"smtp":{"name":"drill-smtp"},"groups":[…]}
+phishctl campaign-create /path/to/campaign.json   # {"template":{…},"page":{…},"smtp":{"name":"drill-smtp"},"groups":[…],"url":"http://127.0.0.1:8443/"}
 ```
 
 - The campaign gate sees a loopback smtp profile → **drill mode, no approval

@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/llm"
 )
 
@@ -381,4 +383,146 @@ func TestTrimErrKeepsValidUTF8(t *testing.T) {
 	if !strings.HasSuffix(got, "…") || len(got) > 300+len("…") {
 		t.Fatalf("trimErr = %q (%d bytes), want at most 300 bytes plus …", got, len(got))
 	}
+}
+
+type stubHTTPStatusErr struct {
+	code int
+	msg  string
+}
+
+func (e stubHTTPStatusErr) Error() string   { return e.msg }
+func (e stubHTTPStatusErr) HTTPStatus() int { return e.code }
+
+// Regression test for Bug 3: statusOf/shouldFailover/isHardFailure inspect
+// HTTPStatus() int on typed errors (including llmrec.EmbeddedProviderError)
+// even when the error string does not match the regex "status NNN".
+func TestHTTPStatusInterfaceClassification(t *testing.T) {
+	err400 := stubHTTPStatusErr{code: 400, msg: "embedded (400) bad schema"}
+	if got := statusOf(err400); got != 400 {
+		t.Fatalf("statusOf(400) = %d, want 400", got)
+	}
+	if shouldFailover(context.Background(), err400) {
+		t.Fatal("embedded 400 must not trigger failover")
+	}
+
+	for _, code := range []int{401, 402, 403} {
+		err := stubHTTPStatusErr{code: code, msg: fmt.Sprintf("embedded (%d) rejected", code)}
+		if got := statusOf(err); got != code {
+			t.Fatalf("statusOf(%d) = %d, want %d", code, got, code)
+		}
+		if !shouldFailover(context.Background(), err) {
+			t.Fatalf("embedded %d should trigger failover", code)
+		}
+		if !isHardFailure(err) {
+			t.Fatalf("embedded %d should be classified as a hard failure", code)
+		}
+	}
+}
+
+type sseFramingProv struct {
+	rawSSE string
+	calls  int
+}
+
+func (p *sseFramingProv) Stream(ctx context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	p.calls++
+	return func(yield func(llm.StreamEvent, error) bool) {
+		if capt := llmrec.CaptureFrom(ctx); capt != nil && p.rawSSE != "" {
+			rc := capt.TeeResponse(200, io.NopCloser(strings.NewReader(p.rawSSE)))
+			_, _ = io.ReadAll(rc)
+		}
+		// Emulate norma emitting trailing empty framing events on an empty/error SSE body.
+		for _, ev := range []llm.StreamEvent{
+			{Type: llm.SEMessageStart},
+			{Type: llm.SEMessageDelta},
+			{Type: llm.SEMessageStop},
+		} {
+			if !yield(ev, nil) {
+				return
+			}
+		}
+	}
+}
+
+func (p *sseFramingProv) Complete(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return llm.Message{}, "", llm.Usage{}, nil
+}
+
+// Regression test for Bugs 2 & 3: llmrec.Recorder buffers trailing empty
+// SEMessageDelta/SEMessageStop on empty/embedded-error streams so llmpool sees
+// !emitted, fails over cleanly, records health, trips the breaker immediately
+// on embedded 402/403, and does NOT fail over on embedded 400.
+func TestPoolFailoverAndHealthOnRecordedEmptyAndEmbeddedErrorStreams(t *testing.T) {
+	t.Run("embedded 403 fails over and trips breaker immediately", func(t *testing.T) {
+		raw := `data: {"choices":[],"error":{"code":403,"message":"cybersecurity risk","metadata":{"provider_code":"cyber_policy"}}}` + "\n"
+		aRaw := &sseFramingProv{rawSSE: raw}
+		a := llmrec.Wrap(aRaw, nil, "m-a", "a", "", "", func() bool { return true })
+		b := okProv("b", "fallback-ok")
+		reg := NewRegistry(nil, nil)
+		p := New([]*Member{member(1, "a", 10, a), member(2, "b", 5, b)}, reg)
+
+		got, err := drain(p.Stream(context.Background(), llm.CompletionRequest{}))
+		if err != nil {
+			t.Fatalf("expected failover to succeed, got %v", err)
+		}
+		if got != "fallback-ok" {
+			t.Fatalf("text=%q, want fallback-ok", got)
+		}
+		if !reg.IsOpen(1) || reg.Get(1).Trips != 1 {
+			t.Fatalf("embedded 403 must trip breaker immediately, state=%+v", reg.Get(1))
+		}
+	})
+
+	t.Run("embedded 402 fails over and trips breaker immediately", func(t *testing.T) {
+		raw := `data: {"choices":[],"error":{"code":402,"message":"insufficient credits"}}` + "\n"
+		aRaw := &sseFramingProv{rawSSE: raw}
+		a := llmrec.Wrap(aRaw, nil, "m-a", "a", "", "", func() bool { return true })
+		b := okProv("b", "fallback-ok")
+		reg := NewRegistry(nil, nil)
+		p := New([]*Member{member(1, "a", 10, a), member(2, "b", 5, b)}, reg)
+
+		got, err := drain(p.Stream(context.Background(), llm.CompletionRequest{}))
+		if err != nil || got != "fallback-ok" {
+			t.Fatalf("got %q / %v, want fallback-ok / nil", got, err)
+		}
+		if !reg.IsOpen(1) || reg.Get(1).Trips != 1 {
+			t.Fatalf("embedded 402 must trip breaker immediately, state=%+v", reg.Get(1))
+		}
+	})
+
+	t.Run("embedded 400 does not fail over or trip breaker", func(t *testing.T) {
+		raw := `data: {"choices":[],"error":{"code":400,"message":"Invalid grammar specification"}}` + "\n"
+		aRaw := &sseFramingProv{rawSSE: raw}
+		a := llmrec.Wrap(aRaw, nil, "m-a", "a", "", "", func() bool { return true })
+		b := okProv("b", "should-not-run")
+		reg := NewRegistry(nil, nil)
+		p := New([]*Member{member(1, "a", 10, a), member(2, "b", 5, b)}, reg)
+
+		_, err := drain(p.Stream(context.Background(), llm.CompletionRequest{}))
+		if err == nil {
+			t.Fatal("expected embedded 400 to surface as error")
+		}
+		if b.calls != 0 {
+			t.Fatalf("embedded 400 must not fail over to backup (b.calls=%d)", b.calls)
+		}
+		if st := reg.Get(1); st.Fails != 0 || st.Trips != 0 || st.Open() {
+			t.Fatalf("embedded 400 must not penalize profile health, state=%+v", st)
+		}
+	})
+
+	t.Run("generic empty stream with trailing framing events fails over and records soft fail", func(t *testing.T) {
+		aRaw := &sseFramingProv{}
+		a := llmrec.Wrap(aRaw, nil, "m-a", "a", "", "", func() bool { return false })
+		b := okProv("b", "backup-ok")
+		reg := NewRegistry(nil, nil)
+		p := New([]*Member{member(1, "a", 10, a), member(2, "b", 5, b)}, reg)
+
+		got, err := drain(p.Stream(context.Background(), llm.CompletionRequest{}))
+		if err != nil || got != "backup-ok" {
+			t.Fatalf("got %q / %v, want backup-ok / nil", got, err)
+		}
+		if st := reg.Get(1); st.Fails != 1 || st.Trips != 0 {
+			t.Fatalf("generic empty stream should record 1 soft fail, state=%+v", st)
+		}
+	})
 }

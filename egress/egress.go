@@ -368,6 +368,19 @@ func (g *Governor) share(ctx context.Context, host, key string, fn func() (any, 
 		}
 	}
 	g.mu.Unlock()
+	done := false
+	defer func() {
+		if done {
+			return
+		}
+		f.err = errNotShared
+		g.mu.Lock()
+		if g.flights[key] == f {
+			delete(g.flights, key)
+		}
+		close(f.done)
+		g.mu.Unlock()
+	}()
 	v, ttl, err := fn()
 	f.val, f.err = v, err
 	g.mu.Lock()
@@ -377,6 +390,7 @@ func (g *Governor) share(ctx context.Context, host, key string, fn func() (any, 
 		delete(g.flights, key)
 	}
 	close(f.done)
+	done = true
 	g.mu.Unlock()
 	return v, err
 }
@@ -464,11 +478,12 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if task == "" || req.Method != http.MethodGet || (req.Body != nil && req.Body != http.NoBody) {
 		return t.send(req)
 	}
-	// The key holds the headers: a request with other credentials is its own.
+	// The key holds the headers and Host override: a request with other
+	// credentials or virtual host is its own.
 	var hdr bytes.Buffer
 	_ = req.Header.Write(&hdr)
 	var own *http.Response // the leader's response when too large to share
-	key := t.namespace + "\x00" + task + "\x00GET " + req.URL.String() + "\x00" + hdr.String()
+	key := t.namespace + "\x00" + task + "\x00GET " + req.URL.String() + "\x00" + req.Host + "\x00" + hdr.String()
 	v, err := t.g.share(req.Context(), HostKey(req.URL), key, func() (any, time.Duration, error) {
 		resp, err := t.send(req)
 		if err != nil {
@@ -499,6 +514,9 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	s := v.(*stored)
 	r := *s.resp
 	r.Header, r.Body, r.ContentLength, r.Request = s.resp.Header.Clone(), io.NopCloser(bytes.NewReader(s.body)), int64(len(s.body)), req
+	if s.resp.Trailer != nil {
+		r.Trailer = s.resp.Trailer.Clone()
+	}
 	return &r, nil
 }
 

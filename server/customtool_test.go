@@ -201,3 +201,27 @@ func TestHTTPToolTruncatesLargeBody(t *testing.T) {
 		t.Fatalf("oversized http body was not truncated: len=%d", len(out))
 	}
 }
+
+func TestRenderTemplateNoDoubleSubstitutionAndDeterministic(t *testing.T) {
+	params := map[string]any{
+		"ports":  "{target}",
+		"target": "; id #",
+	}
+	const want = "nmap -p '{target}' '; id #'"
+	for i := 0; i < 50; i++ {
+		got := renderTemplate("nmap -p {ports} {target}", params, shellQuote)
+		if got != want {
+			t.Fatalf("iteration %d: got %q, want %q (double substitution or non-deterministic order)", i, got, want)
+		}
+	}
+}
+
+func TestHTTPProxyTransportDisablesKeepAlives(t *testing.T) {
+	tr := (&Server{}).httpProxyTransport(httpExec{Proxy: "127.0.0.1:8080"})
+	if tr == nil {
+		t.Fatal("expected non-nil proxy transport")
+	}
+	if !tr.DisableKeepAlives {
+		t.Fatal("per-request proxy transport must set DisableKeepAlives=true to avoid leaking idle connections")
+	}
+}

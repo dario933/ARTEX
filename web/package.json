@@ -19,12 +19,13 @@
     "test:upload": "node --test scripts/upload.test.mjs",
     "test:traffic-stream": "node --test scripts/traffic-stream.test.mjs",
     "test:i18n": "node scripts/check-i18n.mjs && node --test scripts/i18n.test.mjs",
-    "test:bash": "node --test src/lib/bash-exit-status.test.mjs"
+    "test:bash": "node --test src/lib/bash-exit-status.test.mjs",
+    "test:lib": "node --test src/lib/activity-merge.test.mjs src/lib/chat-mentions.test.mjs src/lib/http-href.test.mjs",
+    "test:api-auth": "node --test scripts/api-auth.test.mjs",
+    "test:extension": "node --test scripts/extension.test.mjs"
   },
   "lint-staged": {
-    "*.{js,ts,jsx,tsx}": [
-      "biome check --write --no-errors-on-unmatched"
-    ]
+    "*.{js,ts,jsx,tsx}": ["biome check --write --no-errors-on-unmatched"]
   },
   "dependencies": {
     "@antv/g6": "^5.1.1",

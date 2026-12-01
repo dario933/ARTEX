@@ -36,7 +36,7 @@ enumeration + collection, reported, not escalated.
 | Tool | What it does here | Command |
 |---|---|---|
 | **smbmap** | SMB share + permission enum from a network vantage (no domain cred needed for anonymous/NTLM shares) | `smbmap -H <host> -u <user> -p <pass>` (or anonymous) |
-| **bloodhound-python** | AD object collection (ACL, DCOM, LocalAdmin, RDP, Session, …) from a scoped principal | `bloodhound-python -d <domain> -c All -u <user> -p <pass> -dc <dc-ip> -n` |
+| **bloodhound-python** | AD object collection (ACL, DCOM, LocalAdmin, RDP, Session, …) from a scoped principal (writes JSON files only) | `bloodhound-python -d <domain> -c All -u <user> -p <pass> -ns <dc-ip> -dc <dc-fqdn>` |
 | **Impacket** (60+ CLIs, in `/opt/pytools`) | The AD surface primitives: `GetNPUsers` (AS-REP roast recon), `secretsdump` (only where cred-permitted), `psexec`/`wmiexec` (out of scope here — noted, not run), `netrecon`/`samrdump` for SAMR-level read enum | `GetNPUsers.py <domain>/<user> -dc-ip <dc> -request-all` |
 
 ## Checklist
@@ -60,9 +60,11 @@ enumeration + collection, reported, not escalated.
 
 ### 3. BloodHound collection (collect-only)
 
-- [ ] `bloodhound-python -d <domain> -c All -u <user> -p <pass> -dc <dc-ip> -n`
-  ( `-n` = no graph build, JSON only). Wait for the collection to complete; quote the
-  object counts it reports (users, groups, sessions, localadmins).
+- [ ] `bloodhound-python -d <domain> -c All -u <user> -p <pass> -ns <dc-ip> -dc <dc-fqdn>`
+  (`-ns` takes the DC/DNS IP; `-dc` takes the DC hostname/FQDN, not an IP;
+  `bloodhound-python` writes JSON files by default with no `-n` flag). Wait for
+  the collection to complete; quote the object counts it reports (users, groups,
+  sessions, localadmins).
 - [ ] The resulting `*-bloodhound.json` is the evidence artifact. It is **not** loaded
   into a live solver for attack-path exploitation in this lane; if a path is needed for
   the report, it is derived offline and labeled as such.

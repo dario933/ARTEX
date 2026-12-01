@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+
 import {
   DownloadIcon,
   FileIcon,
@@ -16,34 +17,15 @@ import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
-import {
-  Sheet,
-  SheetContent,
-  SheetFooter,
-  SheetHeader,
-  SheetTitle,
-} from "@/components/ui/sheet";
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import { cn } from "@/lib/utils";
+import { intlLocale, t } from "@/i18n";
 import { api } from "@/lib/api";
 import type { WorkspaceEntry, WorkspaceFile } from "@/lib/types";
-import { intlLocale, t } from "@/i18n";
+import { cn } from "@/lib/utils";
 
 function fmtSize(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -76,24 +58,34 @@ export default function WorkspacePage() {
   const [mkdirOpen, setMkdirOpen] = React.useState(false);
   const [mkdirName, setMkdirName] = React.useState("");
   const uploadRef = React.useRef<HTMLInputElement>(null);
+  const listSeqRef = React.useRef(0);
+  const fileSeqRef = React.useRef(0);
 
-  const load = React.useCallback(
-    (p: string) => {
-      setLoading(true);
-      api
-        .workspaceList(p)
-        .then((r) => {
-          setEntries(r.entries);
-          setPath(r.path);
-        })
-        .catch((e) => toast.error(t("Failed to read directory: {error}", { error: (e as Error).message })))
-        .finally(() => setLoading(false));
-    },
-    [],
-  );
+  const load = React.useCallback((p: string) => {
+    const seq = ++listSeqRef.current;
+    setLoading(true);
+    api
+      .workspaceList(p)
+      .then((r) => {
+        if (seq !== listSeqRef.current) return;
+        setEntries(r.entries);
+        setPath(r.path);
+      })
+      .catch((e) => {
+        if (seq !== listSeqRef.current) return;
+        toast.error(t("Failed to read directory: {error}", { error: (e as Error).message }));
+      })
+      .finally(() => {
+        if (seq === listSeqRef.current) setLoading(false);
+      });
+  }, []);
 
   React.useEffect(() => {
     load("");
+    return () => {
+      listSeqRef.current++;
+      fileSeqRef.current++;
+    };
   }, [load]);
 
   const crumbs = React.useMemo(() => {
@@ -108,10 +100,23 @@ export default function WorkspacePage() {
   }, [path]);
 
   const openFile = (e: WorkspaceEntry) => {
+    const seq = ++fileSeqRef.current;
     api
       .workspaceRead(e.path)
-      .then((f) => setEdit({ file: f, content: f.content ?? "", dirty: false, saving: false }))
-      .catch((err) => toast.error(t("Failed to open file: {error}", { error: (err as Error).message })));
+      .then((f) => {
+        if (seq !== fileSeqRef.current) return;
+        setEdit({ file: f, content: f.content ?? "", dirty: false, saving: false });
+      })
+      .catch((err) => {
+        if (seq !== fileSeqRef.current) return;
+        toast.error(t("Failed to open file: {error}", { error: (err as Error).message }));
+      });
+  };
+
+  const downloadFile = (targetPath: string) => {
+    api
+      .workspaceDownload(targetPath)
+      .catch((err) => toast.error(t("Download failed: {error}", { error: (err as Error).message })));
   };
 
   const saveFile = () => {
@@ -205,13 +210,7 @@ export default function WorkspacePage() {
           <Button variant="ghost" size="icon" className="size-8" onClick={() => load(path)} title={t("Refresh")}>
             <RefreshCwIcon className={cn("size-4", loading && "animate-spin")} />
           </Button>
-          <input
-            ref={uploadRef}
-            type="file"
-            multiple
-            className="hidden"
-            onChange={(e) => doUpload(e.target.files)}
-          />
+          <input ref={uploadRef} type="file" multiple className="hidden" onChange={(e) => doUpload(e.target.files)} />
         </div>
       </div>
 
@@ -262,13 +261,7 @@ export default function WorkspacePage() {
                           size="icon"
                           className="size-7"
                           title={t("Download")}
-                          onClick={() =>
-                            api
-                              .workspaceDownload(e.path)
-                              .catch((err) =>
-                                toast.error(t("Download failed: {error}", { error: (err as Error).message })),
-                              )
-                          }
+                          onClick={() => downloadFile(e.path)}
                         >
                           <DownloadIcon className="size-3.5" />
                         </Button>
@@ -292,7 +285,15 @@ export default function WorkspacePage() {
       </Card>
 
       {/* File view / edit */}
-      <Sheet open={edit !== null} onOpenChange={(o) => !o && setEdit(null)}>
+      <Sheet
+        open={edit !== null}
+        onOpenChange={(o) => {
+          if (!o) {
+            fileSeqRef.current++;
+            setEdit(null);
+          }
+        }}
+      >
         <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 sm:max-w-2xl">
           {edit && (
             <>
@@ -313,7 +314,7 @@ export default function WorkspacePage() {
                       ? t("File too large for online preview/editing.")
                       : t("Binary file; online preview/editing is not supported.")}
                   </p>
-                  <Button variant="outline" onClick={() => api.workspaceDownload(edit.file.path)}>
+                  <Button variant="outline" onClick={() => downloadFile(edit.file.path)}>
                     <DownloadIcon /> {t("Download file")}
                   </Button>
                 </div>
@@ -332,10 +333,7 @@ export default function WorkspacePage() {
                       {edit.dirty ? t("Unsaved changes") : t("In sync")}
                     </span>
                     <div className="flex gap-2">
-                      <Button
-                        variant="outline"
-                        onClick={() => api.workspaceDownload(edit.file.path)}
-                      >
+                      <Button variant="outline" onClick={() => downloadFile(edit.file.path)}>
                         <DownloadIcon /> {t("Download")}
                       </Button>
                       <Button onClick={saveFile} disabled={!edit.dirty || edit.saving}>

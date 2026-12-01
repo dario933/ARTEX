@@ -138,3 +138,47 @@ func TestMalformedConfigIsAnError(t *testing.T) {
 		t.Fatal("Load: want a parse error")
 	}
 }
+
+func TestBuildDSNBracketsIPv6Host(t *testing.T) {
+	dsn := (Database{
+		Host: "::1", Port: 5432, User: "artex", Password: "secret", DBName: "artex", SSLMode: "disable",
+	}).buildDSN()
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatalf("url.Parse(%q): %v", dsn, err)
+	}
+	if u.Host != "[::1]:5432" {
+		t.Fatalf("Host=%q want [::1]:5432", u.Host)
+	}
+}
+
+func TestRedactMasksEscapedQuoteInLibpqPassword(t *testing.T) {
+	cases := []struct {
+		in      string
+		secrets []string
+	}{
+		{
+			in:      `host=localhost password='foo\'bar' dbname=artex`,
+			secrets: []string{"foo", "bar"},
+		},
+		{
+			in:      `host=localhost password='a\\b\'tail' dbname=artex`,
+			secrets: []string{"tail"},
+		},
+		{
+			in:      `host=localhost password="dbl\"quoted" dbname=artex`,
+			secrets: []string{"dbl", "quoted"},
+		},
+	}
+	for _, tc := range cases {
+		got := Redact(tc.in)
+		for _, sec := range tc.secrets {
+			if strings.Contains(got, sec) {
+				t.Errorf("Redact(%q) = %q still leaks %q", tc.in, got, sec)
+			}
+		}
+		if !strings.Contains(got, "dbname=artex") {
+			t.Errorf("Redact(%q) = %q corrupted trailing fields", tc.in, got)
+		}
+	}
+}

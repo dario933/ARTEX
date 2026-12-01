@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -236,5 +238,258 @@ func TestMCPClientAllowsSameOriginRedirect(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status %d", resp.StatusCode)
+	}
+}
+
+func TestNewSSEHandshakeHonorsContextCancellation(t *testing.T) {
+	t.Run("cancelled while waiting for endpoint", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			// Never send the endpoint event; wait until client disconnects.
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_, err := NewSSE(ctx, "test", srv.URL+"/sse", nil, false)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("NewSSE did not honor ctx cancellation: took %v", elapsed)
+		}
+	})
+
+	t.Run("persistent stream outlives handshake context", func(t *testing.T) {
+		messages := make(chan []byte, 4)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/sse":
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprintf(w, "event: endpoint\ndata: http://%s/message\n\n", r.Host)
+				w.(http.Flusher).Flush()
+				for {
+					select {
+					case payload := <-messages:
+						fmt.Fprintf(w, "event: message\ndata: %s\n\n", payload)
+						w.(http.Flusher).Flush()
+					case <-r.Context().Done():
+						return
+					}
+				}
+			case "/message":
+				var req rpcRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				w.WriteHeader(http.StatusAccepted)
+				if req.ID == 0 {
+					return
+				}
+				var res any = map[string]any{"content": []any{map[string]any{"type": "text", "text": "alive"}}}
+				if req.Method == "initialize" {
+					res = map[string]any{"protocolVersion": "2024-11-05", "capabilities": map[string]any{}}
+				}
+				raw, _ := json.Marshal(res)
+				payload, _ := json.Marshal(rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: raw})
+				messages <- payload
+			}
+		}))
+		defer srv.Close()
+
+		connectCtx, cancelConnect := context.WithTimeout(context.Background(), 5*time.Second)
+		c, err := NewSSE(connectCtx, "test", srv.URL+"/sse", nil, false)
+		if err != nil {
+			cancelConnect()
+			t.Fatalf("NewSSE: %v", err)
+		}
+		defer c.Close()
+		// Cancel the connect ctx; the persistent SSE stream must remain usable.
+		cancelConnect()
+
+		callCtx, cancelCall := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancelCall()
+		got, err := c.Call(callCtx, "ping", nil)
+		if err != nil || got != "alive" {
+			t.Fatalf("Call after connectCtx cancel = %q, %v; want alive, nil", got, err)
+		}
+	})
+}
+
+func TestReadSSEBoundsLineLength(t *testing.T) {
+	base, err := url.Parse("https://mcp.example.com/sse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oversized := "data: " + strings.Repeat("a", mcpMaxRPCBytes+64) + "\n"
+	if _, err := readSSEEndpoint(bufio.NewReader(strings.NewReader(oversized)), base); err == nil {
+		t.Fatal("readSSEEndpoint accepted oversized line")
+	}
+
+	c := &Client{
+		streamDone: make(chan struct{}),
+		pending:    make(map[int]chan *rpcResponse),
+	}
+	c.readLegacySSE(bufio.NewReader(strings.NewReader(oversized)))
+	select {
+	case <-c.streamDone:
+	default:
+		t.Fatal("readLegacySSE did not close streamDone")
+	}
+	if err := c.terminalStreamErr(); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("terminalStreamErr = %v, want line limit error", err)
+	}
+}
+
+func TestLegacyRoundTripDoesNotHangAfterCloseOrDisconnect(t *testing.T) {
+	t.Run("after Close", func(t *testing.T) {
+		messages := make(chan []byte, 4)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/sse":
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprintf(w, "event: endpoint\ndata: http://%s/message\n\n", r.Host)
+				w.(http.Flusher).Flush()
+				for {
+					select {
+					case payload := <-messages:
+						fmt.Fprintf(w, "event: message\ndata: %s\n\n", payload)
+						w.(http.Flusher).Flush()
+					case <-r.Context().Done():
+						return
+					}
+				}
+			case "/message":
+				var req rpcRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				w.WriteHeader(http.StatusAccepted)
+				if req.Method == "initialize" {
+					raw, _ := json.Marshal(map[string]any{"protocolVersion": "2024-11-05", "capabilities": map[string]any{}})
+					payload, _ := json.Marshal(rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: raw})
+					messages <- payload
+				}
+				// Intentionally never answer other methods.
+			}
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		c, err := NewSSE(ctx, "test", srv.URL+"/sse", nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Close while a call is in flight, then issue another call after Close.
+		inFlightDone := make(chan error, 1)
+		go func() {
+			_, callErr := c.Call(ctx, "hang", nil)
+			inFlightDone <- callErr
+		}()
+		time.Sleep(50 * time.Millisecond)
+		_ = c.Close()
+
+		select {
+		case err := <-inFlightDone:
+			if err == nil {
+				t.Fatal("in-flight call should fail after Close()")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("in-flight legacyRoundTrip hung after Close()")
+		}
+
+		// A subsequent call after Close must also fail immediately without hanging.
+		subDone := make(chan error, 1)
+		go func() {
+			_, callErr := c.Call(ctx, "after_close", nil)
+			subDone <- callErr
+		}()
+		select {
+		case err := <-subDone:
+			if err == nil {
+				t.Fatal("subsequent call after Close() should fail")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("subsequent legacyRoundTrip hung after Close()")
+		}
+	})
+
+	t.Run("multiple calls after server disconnect", func(t *testing.T) {
+		dropStream := make(chan struct{})
+		messages := make(chan []byte, 4)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/sse":
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprintf(w, "event: endpoint\ndata: http://%s/message\n\n", r.Host)
+				w.(http.Flusher).Flush()
+				for {
+					select {
+					case payload := <-messages:
+						fmt.Fprintf(w, "event: message\ndata: %s\n\n", payload)
+						w.(http.Flusher).Flush()
+					case <-dropStream:
+						return
+					case <-r.Context().Done():
+						return
+					}
+				}
+			case "/message":
+				var req rpcRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				w.WriteHeader(http.StatusAccepted)
+				if req.Method == "initialize" {
+					raw, _ := json.Marshal(map[string]any{"protocolVersion": "2024-11-05", "capabilities": map[string]any{}})
+					payload, _ := json.Marshal(rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: raw})
+					messages <- payload
+				}
+			}
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		c, err := NewSSE(ctx, "test", srv.URL+"/sse", nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		close(dropStream)
+		<-c.streamDone
+
+		for i := range 2 {
+			done := make(chan error, 1)
+			go func() {
+				_, callErr := c.Call(ctx, "after_drop", nil)
+				done <- callErr
+			}()
+			select {
+			case err := <-done:
+				if err == nil || !errors.Is(err, io.EOF) {
+					t.Fatalf("call #%d err = %v, want wrapped io.EOF", i+1, err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("call #%d hung after stream disconnect", i+1)
+			}
+		}
+	})
+}
+
+func TestSSEContentTypeCaseInsensitiveAndMultilineData(t *testing.T) {
+	if !isEventStream("Text/Event-Stream; charset=utf-8") || !isEventStream("TEXT/EVENT-STREAM") {
+		t.Fatal("isEventStream must match text/event-stream case-insensitively")
+	}
+	if isEventStream("application/json") {
+		t.Fatal("application/json misclassified as event stream")
+	}
+	multiline := "data: {\"jsonrpc\":\"2.0\",\n" +
+		"data: \"id\":7,\n" +
+		"data: \"result\":{\"ok\":true}}\n\n"
+	resp, err := parseSSE(strings.NewReader(multiline), 7)
+	if err != nil || resp == nil || resp.ID != 7 {
+		t.Fatalf("parseSSE multiline = %+v, %v", resp, err)
 	}
 }

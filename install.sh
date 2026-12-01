@@ -111,12 +111,14 @@ install_docker(){
   ensure_buildx
   if [ ! -f .env ]; then
     cp .env.example .env 2>/dev/null || true
+    chmod 600 .env
     local pw key
     pw="$(ask 'Postgres password (press Enter to generate randomly)' "$(rand)")"
     key="$(ask 'ANTHROPIC_API_KEY (may be empty, configure later in the UI)' '')"
     sed -i.bak "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=$(sed_repl "$pw")|" .env
     sed -i.bak "s|^ANTHROPIC_API_KEY=.*|ANTHROPIC_API_KEY=$(sed_repl "$key")|" .env
     rm -f .env.bak
+    chmod 600 .env
     ok ".env generated (POSTGRES_PASSWORD set)"
   else
     info "reusing existing .env"
@@ -136,9 +138,11 @@ install_local(){
     2)
       ensure_docker
       local pw; pw="$(ask 'Postgres password (press Enter for random)' "$(rand)")"
-      docker run -d --name artex-pg -p 5432:5432 \
-        -e POSTGRES_USER=artex -e POSTGRES_PASSWORD="$pw" -e POSTGRES_DB=artex \
-        -v artex-pg:/var/lib/postgresql/data postgres:16-alpine
+      POSTGRES_PASSWORD="$pw" docker run -d --name artex-pg -p 127.0.0.1:5432:5432 \
+        -e POSTGRES_USER=artex -e POSTGRES_PASSWORD -e POSTGRES_DB=artex \
+        -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
+        -v artex-pg:/var/lib/postgresql/data \
+        postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
       DB_HOST=127.0.0.1 DB_PORT=5432 DB_USER=artex DB_PASS="$pw" DB_NAME=artex DB_SSL=disable ;;
     *)
       DB_HOST="$(ask 'Database host' 127.0.0.1)"
@@ -151,7 +155,9 @@ install_local(){
 
   # generate config.json (string values JSON-escaped: a password may contain " or \)
   case "$DB_PORT" in (*[!0-9]*|'') die "port must be a number: $DB_PORT" ;; esac
-  cat > config.json <<JSON
+  (
+    umask 077
+    cat > config.json <<JSON
 {
   "database": {
     "host": $(json_str "$DB_HOST"),
@@ -163,6 +169,8 @@ install_local(){
   }
 }
 JSON
+  )
+  chmod 600 config.json
   ok "config.json generated"
 
   # go environment check

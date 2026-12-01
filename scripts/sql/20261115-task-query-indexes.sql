@@ -7,12 +7,12 @@ SET max_parallel_maintenance_workers = 1;
 
 -- db/commands.go joins by tool_use_id without an exploration_id constraint.
 -- The existing (exploration_id, tool_use_id, id) index has the wrong leading key.
-CREATE INDEX CONCURRENTLY idx_activity_tool_result_lookup
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_activity_tool_result_lookup
     ON public.activity (tool_use_id) INCLUDE (is_error)
     WHERE kind = 'tool_result';
 
 -- Match TokenByModel's actual COALESCE(task_id, '') predicate and cover its sums.
-CREATE INDEX CONCURRENTLY idx_llm_usage_task_model_tokens
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_llm_usage_task_model_tokens
     ON public.llm_usage ((COALESCE(task_id, '')), model)
     INCLUDE (task_id, input_tokens, output_tokens, cache_read, cache_write);
 

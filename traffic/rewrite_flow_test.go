@@ -1314,3 +1314,53 @@ func TestRewriteWebSocketTracedNotRewritten(t *testing.T) {
 		t.Fatalf("messages %+v", msgs)
 	}
 }
+
+func TestSnapTableConvertAndRefusePreserveHooks(t *testing.T) {
+	now := time.Now()
+	tbl := newSnapTable()
+	tbl.maxEntries = 1
+	tbl.maxBytes = 1024
+	tbl.maxTombs = 4
+	tbl.ttl = time.Minute
+	tbl.now = func() time.Time { return now }
+
+	hs, errs := CompileHooks([]HookDef{
+		{
+			ID:      41,
+			Name:    "noop",
+			Enabled: true,
+			Phase:   rewrite.PhaseResponse,
+			Source:  `package hook; func OnResponse(req *Request, resp *Response) error { return nil }`,
+		},
+	}, []byte("test-key-32-bytes-00000000000000"))
+	if len(errs) != 0 {
+		t.Fatalf("CompileHooks: %v", errs)
+	}
+
+	k1 := flowKey{1}
+	live1 := make(chan struct{})
+	if !tbl.reserve(k1, &reqSnap{done: live1, hooks: hs, host: "a.test", cost: 100}) {
+		t.Fatal("first reservation failed")
+	}
+
+	// 1. Refuse path (within debounce window): tombstone must preserve hooks.
+	k2 := flowKey{2}
+	live2 := make(chan struct{})
+	if tbl.reserve(k2, &reqSnap{done: live2, hooks: hs, host: "b.test", cost: 100}) {
+		t.Fatal("expected capacity refusal for k2")
+	}
+	if s2 := tbl.slots[k2]; s2 == nil || !s2.tomb || s2.hooks != hs {
+		t.Fatalf("refuseLocked tombstone = %+v, want hooks preserved", s2)
+	}
+
+	// 2. Convert path (past TTL and debounce): victim tombstone must preserve hooks.
+	now = now.Add(2 * time.Minute)
+	k3 := flowKey{3}
+	live3 := make(chan struct{})
+	if !tbl.reserve(k3, &reqSnap{done: live3, hooks: hs, host: "c.test", cost: 100}) {
+		t.Fatal("expected k3 reservation to succeed by converting k1")
+	}
+	if s1 := tbl.slots[k1]; s1 == nil || !s1.tomb || s1.hooks != hs {
+		t.Fatalf("convertLocked tombstone = %+v, want hooks preserved", s1)
+	}
+}
