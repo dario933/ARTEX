@@ -13,8 +13,11 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -332,5 +335,208 @@ func TestWorkerExecuteCachePrefixEndToEnd(t *testing.T) {
 	if mainOn.DynamicBoundary != mainOff.DynamicBoundary || !slices.Equal(mainOn.System, mainOff.System) {
 		t.Fatalf("mainagent changed under ARTEX_CACHE_PREFIX=1: off=(%d,len=%d) on=(%d,len=%d)",
 			mainOff.DynamicBoundary, len(mainOff.System), mainOn.DynamicBoundary, len(mainOn.System))
+	}
+}
+
+// TestWorkerCachePrefixSharedAcrossIntentsAndDeterministicTools verifies that
+// two different intents on the same task share an identical static + task-static
+// system prompt prefix (role instructions, static rules, framed lessons, task
+// constraints, finding guidance, skill index) with NO per-intent volatile fields
+// appearing before it, and that the worker tool list & schemas serialize in a
+// 100% deterministic order regardless of input tool permutation.
+func TestWorkerCachePrefixSharedAcrossIntentsAndDeterministicTools(t *testing.T) {
+	prevProfile := egress.CurrentProfile()
+	t.Cleanup(func() { egress.SetProfile(prevProfile) })
+	egress.SetProfile(egress.Profiles["balanced"])
+
+	w := NewWorker(nil, "test-model", "/data", nil, 0, 2)
+	w.SetLessonsBlock("- [positive, 2 evidence] sqli: confirmed on /search")
+
+	intent1 := &db.Node{ID: 101, Payload: json.RawMessage(`{"summary":"probe auth login flow","asset_ids":[11]}`)}
+	intent2 := &db.Node{ID: 202, Payload: json.RawMessage(`{"summary":"probe billing webhooks","asset_ids":[22]}`)}
+
+	def1 := DeferredInfo{
+		FindingGuidance: "\n\n**Finding guidance**: verify proof before reporting.",
+		SkillIndex:      SkillIndexBlock([]string{"web-authz-testing", "api-recon", "sqli-check"}),
+		GlobalNames:     []string{"mcp__zap__scan", "mcp__burp__send"},
+	}
+	// Reversed GlobalNames order simulating Go map iteration randomness.
+	def2 := DeferredInfo{
+		FindingGuidance: def1.FindingGuidance,
+		SkillIndex:      SkillIndexBlock([]string{"sqli-check", "web-authz-testing", "api-recon"}),
+		GlobalNames:     []string{"mcp__burp__send", "mcp__zap__scan"},
+	}
+
+	const constraints = "\n\n[Operation constraints]\n- do not touch prod"
+	noise := noiseProfileBlock()
+
+	for _, split := range []bool{false, true} {
+		t.Run(fmt.Sprintf("split=%v", split), func(t *testing.T) {
+			sys1, bound1 := buildWorkerSystemPrompt(workerPromptInputs{
+				proxyAddr:     "127.0.0.1:8788",
+				caCert:        "/ca.pem",
+				dataDir:       "/data",
+				runDir:        "/data/tasks/9/i101",
+				noiseBlock:    noise,
+				constraints:   constraints,
+				framedLessons: w.framedLessons,
+				intent:        intent1,
+				def:           def1,
+				split:         split,
+			})
+			sys2, bound2 := buildWorkerSystemPrompt(workerPromptInputs{
+				proxyAddr:     "127.0.0.1:8788",
+				caCert:        "/ca.pem",
+				dataDir:       "/data",
+				runDir:        "/data/tasks/9/i202",
+				noiseBlock:    noise,
+				constraints:   constraints,
+				framedLessons: w.framedLessons,
+				intent:        intent2,
+				def:           def2,
+				split:         split,
+			})
+			if bound1 != bound2 {
+				t.Fatalf("boundary mismatch: %d vs %d", bound1, bound2)
+			}
+			if split && sys1[0] != sys2[0] {
+				t.Fatalf("static System[0] differs between sibling intents")
+			}
+
+			// Flat joined prompt (what OpenAI/vLLM --enable-prefix-caching hashes).
+			flat1 := strings.Join(sys1, "\n\n")
+			flat2 := strings.Join(sys2, "\n\n")
+
+			// Find first byte where the two intents diverge.
+			divAt := 0
+			for divAt < len(flat1) && divAt < len(flat2) && flat1[divAt] == flat2[divAt] {
+				divAt++
+			}
+			sharedPrefix := flat1[:divAt]
+
+			// Every static & task-static block MUST sit completely inside sharedPrefix.
+			for _, want := range []string{
+				"You are an \"executor\" (work agent)",
+				"traffic_search",
+				"balanced",
+				"do not touch prod",
+				"sqli: confirmed on /search",
+				"field=lessons]]",
+				"Finding guidance",
+				"api-recon, sqli-check, web-authz-testing",
+			} {
+				if !strings.Contains(sharedPrefix, want) {
+					t.Errorf("shared prefix missing static/task-static section %q (divAt=%d)", want, divAt)
+				}
+			}
+
+			// NO per-intent dynamic field may appear before the static/task-static prefix.
+			for _, volatile := range []string{
+				"/data/tasks/9/i101",
+				"/data/tasks/9/i202",
+				"probe auth login flow",
+				"probe billing webhooks",
+				"Intent id: 101",
+				"Intent id: 202",
+			} {
+				if strings.Contains(sharedPrefix, volatile) {
+					t.Errorf("shared prefix unexpectedly contains per-intent field %q", volatile)
+				}
+			}
+
+			// Deferred tools block must be identical despite reversed GlobalNames order.
+			idx1 := strings.Index(flat1, "<available-deferred-tools>")
+			idx2 := strings.Index(flat2, "<available-deferred-tools>")
+			if idx1 < 0 || idx2 < 0 || flat1[idx1:] != flat2[idx2:] {
+				t.Fatalf("deferred tools block not deterministically ordered across intents")
+			}
+		})
+	}
+
+	// Byte-exact equivalence between split=false and split=true for each intent.
+	offSys, _ := buildWorkerSystemPrompt(workerPromptInputs{
+		proxyAddr: "127.0.0.1:8788", caCert: "/ca.pem", dataDir: "/data", runDir: "/data/tasks/9/i101",
+		noiseBlock: noise, constraints: constraints, framedLessons: w.framedLessons, intent: intent1, def: def1, split: false,
+	})
+	onSys, _ := buildWorkerSystemPrompt(workerPromptInputs{
+		proxyAddr: "127.0.0.1:8788", caCert: "/ca.pem", dataDir: "/data", runDir: "/data/tasks/9/i101",
+		noiseBlock: noise, constraints: constraints, framedLessons: w.framedLessons, intent: intent1, def: def1, split: true,
+	})
+	if strings.Join(onSys, "\n\n") != strings.Join(offSys, "\n\n") {
+		t.Fatalf("visible system prompt differs between split=false and split=true")
+	}
+
+	// Deterministic tool ordering and schema JSON across shuffled tool inputs.
+	mkTool := func(name string, props map[string]any) actool.CoreTool {
+		return actool.Build(actool.Spec{
+			Name:        name,
+			Description: "desc for " + name,
+			Schema: map[string]any{
+				"type":       "object",
+				"properties": props,
+				"required":   []string{"a"},
+			},
+			Run: func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
+				return actool.Text("ok"), nil
+			},
+		})
+	}
+	tZ := mkTool("zebra_tool", map[string]any{"z": map[string]any{"type": "string"}, "a": map[string]any{"type": "string"}})
+	tA := mkTool("alpha_tool", map[string]any{"b": map[string]any{"type": "integer"}, "a": map[string]any{"type": "string"}})
+	tM := mkTool("middle_tool", map[string]any{"c": map[string]any{"type": "boolean"}, "a": map[string]any{"type": "string"}})
+
+	order1 := canonicalWorkerTools([]actool.CoreTool{tZ, tA, tM})
+	order2 := canonicalWorkerTools([]actool.CoreTool{tM, tZ, tA})
+
+	gotNames1 := []string{order1[0].Name(), order1[1].Name(), order1[2].Name()}
+	gotNames2 := []string{order2[0].Name(), order2[1].Name(), order2[2].Name()}
+	wantNames := []string{"alpha_tool", "middle_tool", "zebra_tool"}
+	if !slices.Equal(gotNames1, wantNames) || !slices.Equal(gotNames2, wantNames) {
+		t.Fatalf("canonical tool order = %v / %v, want %v", gotNames1, gotNames2, wantNames)
+	}
+
+	// Verify end-to-end through agentcore.Session that CompletionRequest.Tools
+	// marshals byte-identically for two different intents with permuted tool inputs.
+	runSession := func(tools []actool.CoreTool, sys []string, bound int, prompt string) llm.CompletionRequest {
+		prov := &captureReqProvider{}
+		sess := agentcore.NewSession(agentcore.Options{
+			Provider:               prov,
+			SystemPrompt:           sys,
+			DynamicBoundary:        bound,
+			Tools:                  canonicalWorkerTools(tools),
+			PermissionMode:         permission.ModeBypass,
+			DisableBackgroundTasks: true,
+			MaxTurns:               1,
+		})
+		defer sess.Close()
+		for _, err := range sess.Prompt(t.Context(), prompt) {
+			if err != nil {
+				t.Fatalf("session prompt: %v", err)
+			}
+		}
+		return prov.last()
+	}
+
+	sysA, boundA := buildWorkerSystemPrompt(workerPromptInputs{
+		proxyAddr: "127.0.0.1:8788", caCert: "/ca.pem", dataDir: "/data", runDir: "/data/tasks/9/i101",
+		noiseBlock: noise, constraints: constraints, framedLessons: w.framedLessons, intent: intent1, def: def1, split: true,
+	})
+	sysB, boundB := buildWorkerSystemPrompt(workerPromptInputs{
+		proxyAddr: "127.0.0.1:8788", caCert: "/ca.pem", dataDir: "/data", runDir: "/data/tasks/9/i202",
+		noiseBlock: noise, constraints: constraints, framedLessons: w.framedLessons, intent: intent2, def: def2, split: true,
+	})
+	reqA := runSession([]actool.CoreTool{tZ, tA, tM}, sysA, boundA, "start intent 101")
+	reqB := runSession([]actool.CoreTool{tM, tZ, tA}, sysB, boundB, "start intent 202")
+
+	toolsA, err := json.Marshal(reqA.Tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	toolsB, err := json.Marshal(reqB.Tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(toolsA) != string(toolsB) {
+		t.Fatalf("serialized Tools differ across intents:\nA=%s\nB=%s", toolsA, toolsB)
 	}
 }

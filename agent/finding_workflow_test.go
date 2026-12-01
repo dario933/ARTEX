@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -142,5 +143,103 @@ func TestFindingWorkflowToolsTrafficCaptureOffNotice(t *testing.T) {
 				t.Fatalf("binding=%v %s: unexpected capture-off notice when capture is ON", binding, tool.Name())
 			}
 		}
+	}
+}
+
+func TestFindingWorkflowProofBindingHintOnlyWhenUnbound(t *testing.T) {
+	oldPolicy, oldCapture, oldResolve, oldAugment := FindingTrafficBindingEnabled(), TrafficCaptureEnabled(), ToolResolve(), ToolAugment()
+	t.Cleanup(func() {
+		SetFindingTrafficBindingEnabled(oldPolicy)
+		SetTrafficCaptureEnabled(oldCapture)
+		SetToolResolve(oldResolve)
+		SetToolAugment(oldAugment)
+	})
+	SetToolAugment(nil)
+	SetToolResolve(nil)
+	bindingOn := true
+	captureOn := true
+	SetFindingTrafficBindingEnabled(func() bool { return bindingOn })
+	SetTrafficCaptureEnabled(func() bool { return captureOn })
+
+	var nextReply actool.Result
+	stubReport := writeTool("report_finding", "stub report_finding", obj(map[string]any{}), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+		return nextReply, nil
+	})
+	tools, _, cleanup := AugmentTools(t.Context(), "worker", []actool.CoreTool{stubReport})
+	defer cleanup()
+	if len(tools) != 1 {
+		t.Fatalf("expected 1 tool, got %d", len(tools))
+	}
+	report := tools[0]
+
+	// Case 1: Zero bound traffic -> proof_hint is added without breaking RecordedFinding JSON.
+	nextReply = actool.Text(`finding recorded: 12` + "\n" + `{"finding_id":"42","finding_node_id":"12","traffic":{"finding_id":"42","version":0,"report_version":0,"bindings":[]},"evidence_status":"not_bound","evidence_note":"Finding saved without bound traffic."}`)
+	res, err := report.Call(t.Context(), json.RawMessage(`{}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("unbound call failed: err=%v res=%s", err, res.Flatten())
+	}
+	text := res.Flatten()
+	if !strings.HasPrefix(text, "finding recorded: 12\n") {
+		t.Fatalf("first line contract broken: %q", text)
+	}
+	jsonPart := strings.SplitN(text, "\n", 2)[1]
+	var rec db.RecordedFinding
+	if err := json.Unmarshal([]byte(jsonPart), &rec); err != nil {
+		t.Fatalf("RecordedFinding JSON unmarshal failed: %v (%s)", err, jsonPart)
+	}
+	if rec.FindingID != 42 || rec.NodeID != 12 {
+		t.Fatalf("ids = finding %d / node %d, want 42 / 12", rec.FindingID, rec.NodeID)
+	}
+	var objResp map[string]any
+	if err := json.Unmarshal([]byte(jsonPart), &objResp); err != nil {
+		t.Fatalf("map unmarshal failed: %v", err)
+	}
+	hint, _ := objResp["proof_hint"].(string)
+	for _, want := range []string{"HTTP_PROXY", "127.0.0.1:8788", "traffic_list", "bind_finding_traffic", "42"} {
+		if !strings.Contains(hint, want) {
+			t.Fatalf("proof_hint missing %q: %q", want, hint)
+		}
+	}
+
+	// Case 2: Bound traffic -> proof_hint must NOT appear.
+	nextReply = actool.Text(`finding recorded: 13` + "\n" + `{"finding_id":"43","finding_node_id":"13","traffic":{"finding_id":"43","version":1,"report_version":0,"bindings":[{"id":1,"role":"proof"}]},"evidence_status":"bound"}`)
+	res, err = report.Call(t.Context(), json.RawMessage(`{}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("bound call failed: err=%v res=%s", err, res.Flatten())
+	}
+	if strings.Contains(res.Flatten(), "proof_hint") {
+		t.Fatalf("unexpected proof_hint when traffic is already bound: %s", res.Flatten())
+	}
+
+	// Case 3: Duplicate suppression -> proof_hint must NOT appear.
+	nextReply = actool.Text(`finding matched to existing finding_id 42 (node 12, triage confidence 0.91) — not registered again` + "\n" + `{"duplicate_of_finding_id":42,"evidence_status":"duplicate_not_registered"}`)
+	res, err = report.Call(t.Context(), json.RawMessage(`{}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("duplicate suppression call failed: err=%v res=%s", err, res.Flatten())
+	}
+	if strings.Contains(res.Flatten(), "proof_hint") {
+		t.Fatalf("unexpected proof_hint on duplicate suppression: %s", res.Flatten())
+	}
+
+	// Case 4: Traffic capture explicitly OFF -> proof_hint must NOT appear.
+	captureOn = false
+	nextReply = actool.Text(`finding recorded: 14` + "\n" + `{"finding_id":"44","finding_node_id":"14","traffic":{"finding_id":"44","version":0,"report_version":0,"bindings":[]},"evidence_status":"not_bound"}`)
+	res, err = report.Call(t.Context(), json.RawMessage(`{}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("capture-off call failed: err=%v res=%s", err, res.Flatten())
+	}
+	if strings.Contains(res.Flatten(), "proof_hint") {
+		t.Fatalf("unexpected proof_hint when traffic capture is off: %s", res.Flatten())
+	}
+
+	// Case 5: Binding switched OFF at runtime -> proof_hint must NOT appear.
+	captureOn = true
+	bindingOn = false
+	res, err = report.Call(t.Context(), json.RawMessage(`{}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("binding-off call failed: err=%v res=%s", err, res.Flatten())
+	}
+	if strings.Contains(res.Flatten(), "proof_hint") {
+		t.Fatalf("unexpected proof_hint when binding is off: %s", res.Flatten())
 	}
 }

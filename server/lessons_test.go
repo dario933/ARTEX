@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -19,6 +20,100 @@ func TestRSILessonsMode(t *testing.T) {
 		if got := rsiLessonsMode(); got != want {
 			t.Fatalf("ARTEX_RSI_LESSONS=%q -> %q, want %q", raw, got, want)
 		}
+	}
+	t.Setenv("ARTEX_RSI_LESSONS", "")
+	var nilSrv *Server
+	if got := nilSrv.rsiLessonsMode(); got != "off" {
+		t.Fatalf("nil Server rsiLessonsMode() = %q, want off", got)
+	}
+}
+
+func TestLessonsModeResolutionAndDBFallback(t *testing.T) {
+	dbVal := ""
+	dbOK := false
+	var dbErr error
+	lookup := func(key string) (string, bool, error) {
+		if key != settingRSILessonsMode {
+			t.Fatalf("unexpected setting key %q, want %q", key, settingRSILessonsMode)
+		}
+		return dbVal, dbOK, dbErr
+	}
+
+	// Default off when neither env nor DB is set.
+	if got := resolveRSILessonsMode("", lookup); got != "off" {
+		t.Fatalf("empty env + unset DB -> %q, want off", got)
+	}
+	// DB setting fallback when env is empty/whitespace.
+	for raw, want := range map[string]string{
+		"shadow":   "shadow",
+		"INJECT":   "inject",
+		" inject ": "inject",
+		"off":      "off",
+		"bogus":    "off",
+	} {
+		dbVal, dbOK, dbErr = raw, true, nil
+		if got := resolveRSILessonsMode("   ", lookup); got != want {
+			t.Fatalf("DB=%q with empty env -> %q, want %q", raw, got, want)
+		}
+	}
+	// DB error fails safe to off.
+	dbVal, dbOK, dbErr = "inject", true, errors.New("db down")
+	if got := resolveRSILessonsMode("", lookup); got != "off" {
+		t.Fatalf("DB error -> %q, want off", got)
+	}
+	// Env var takes precedence over DB setting when non-empty.
+	dbVal, dbOK, dbErr = "inject", true, nil
+	if got := resolveRSILessonsMode("off", lookup); got != "off" {
+		t.Fatalf("env=off with DB=inject -> %q, want off", got)
+	}
+	if got := resolveRSILessonsMode("shadow", lookup); got != "shadow" {
+		t.Fatalf("env=shadow with DB=inject -> %q, want shadow", got)
+	}
+}
+
+func TestLessonsModeDBSettingFallbackPG(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		db.SkipPGUnavailable(t, err)
+	}
+	defer m.Close()
+	clear := func() {
+		_, _ = m.pg.Exec(`DELETE FROM settings WHERE key=$1`, settingRSILessonsMode)
+	}
+	clear()
+	defer clear()
+
+	s := &Server{m: m}
+	t.Setenv("ARTEX_RSI_LESSONS", "")
+	if got := s.rsiLessonsMode(); got != "off" {
+		t.Fatalf("unset env & unset DB -> %q, want off", got)
+	}
+
+	for raw, want := range map[string]string{
+		"shadow":   "shadow",
+		"INJECT":   "inject",
+		"off":      "off",
+		"nonsense": "off",
+	} {
+		if err := m.pg.SetSetting(settingRSILessonsMode, raw); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.rsiLessonsMode(); got != want {
+			t.Fatalf("DB rsi_lessons_mode=%q with empty env -> %q, want %q", raw, got, want)
+		}
+	}
+
+	// Non-empty ARTEX_RSI_LESSONS env var must take precedence over DB setting.
+	if err := m.pg.SetSetting(settingRSILessonsMode, "inject"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_RSI_LESSONS", "off")
+	if got := s.rsiLessonsMode(); got != "off" {
+		t.Fatalf("env=off with DB=inject -> %q, want off", got)
+	}
+	t.Setenv("ARTEX_RSI_LESSONS", "shadow")
+	if got := s.rsiLessonsMode(); got != "shadow" {
+		t.Fatalf("env=shadow with DB=inject -> %q, want shadow", got)
 	}
 }
 

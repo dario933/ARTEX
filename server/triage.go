@@ -6,18 +6,34 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
 )
 
-// triageClient builds the advisory triage client from the configured profile, or
-// nil when triage is off. The profile's base_url must serve the decision-model
-// contract at <base_url>/systemone; the model is the profile's model. Built per
-// agent run (cheap: one settings read + one profile read), so toggling the setting
-// takes effect on the next run without an agent rebuild.
+type triageClientCacheKey struct {
+	profileID int64
+	baseURL   string
+	model     string
+	apiKey    string
+	allowList string
+}
+
+var (
+	triageClientCacheMu sync.Mutex
+	triageClientCache   = map[triageClientCacheKey]*agent.SystemOneClient{}
+)
+
+// triageClient builds (or returns a cached) advisory triage client from the
+// configured profile, or nil when triage is off. The profile's base_url serves
+// /systemone or falls back automatically to OpenAI /chat/completions JSON mode.
+// Caching by profile config preserves the /systemone -> /chat/completions
+// fallback state across calls so subsequent report_finding checks skip the
+// extra 404 round-trip.
 //
 // Fail-open by design: an unreadable setting, a missing profile or a profile with
 // no base_url/model returns nil, and report_finding behaves exactly as before.
@@ -34,11 +50,40 @@ func (s *Server) triageClient() agent.TriageClient {
 	if strings.TrimSpace(p.BaseURL) == "" || strings.TrimSpace(p.Model) == "" {
 		return nil
 	}
-	client := s.triageHTTPClient(p.BaseURL)
+	return s.cachedTriageClient(id, p.BaseURL, p.Model, p.APIKey)
+}
+
+func (s *Server) cachedTriageClient(profileID int64, baseURL, model, apiKey string) agent.TriageClient {
+	key := triageClientCacheKey{
+		profileID: profileID,
+		baseURL:   baseURL,
+		model:     model,
+		apiKey:    apiKey,
+		allowList: os.Getenv(LLMPrivateEndpointsEnv),
+	}
+	triageClientCacheMu.Lock()
+	if cached, ok := triageClientCache[key]; ok {
+		triageClientCacheMu.Unlock()
+		return cached
+	}
+	triageClientCacheMu.Unlock()
+
+	client := s.triageHTTPClient(baseURL)
 	if client == nil {
 		return nil
 	}
-	return &agent.SystemOneClient{BaseURL: p.BaseURL, APIKey: p.APIKey, Model: p.Model, HTTP: client}
+	tc := &agent.SystemOneClient{BaseURL: baseURL, APIKey: apiKey, Model: model, HTTP: client}
+	triageClientCacheMu.Lock()
+	if existing, ok := triageClientCache[key]; ok {
+		triageClientCacheMu.Unlock()
+		return existing
+	}
+	if len(triageClientCache) >= 64 {
+		clear(triageClientCache)
+	}
+	triageClientCache[key] = tc
+	triageClientCacheMu.Unlock()
+	return tc
 }
 
 // triageHTTPClient builds the HTTP client for the decision endpoint under the same

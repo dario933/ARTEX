@@ -1,8 +1,10 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/Autumn-27/artex/db"
@@ -179,6 +181,9 @@ func findingWorkflowTools(agentKey string, tools []actool.CoreTool) ([]actool.Co
 		if note != "" {
 			out[i] = DecorateTool(tool, tool.Description()+note, tool.InputSchema())
 		}
+		if tool.Name() == "report_finding" {
+			out[i] = wrapReportFindingProofHint(out[i])
+		}
 	}
 	guidance := ""
 	if has["report_finding"] || has["add_task_hint"] || has["add_hint"] {
@@ -251,3 +256,90 @@ func (t *ToolSet) findingRefsFromHint(hintID int64, explicit []db.TrafficRef) ([
 // (S1). The server downgrades any finding whose declaration does not hold up,
 // so the agent must never state a level or quote it cannot read in the bound body.
 const findingVerificationGuidance = "\n\n**Verification (S1)**: when you call update_finding_report, also declare poe_level (0-4) and evidence_quotes. poe_level 1 = error, timing or response variation; 2 = structural manipulation (boolean, UNION, parser difference); 3 = actual data extracted; 4 = critical impact (admin credentials, code execution). L3 is the minimum for a verified finding. evidence_quotes must be exact lines copied from a bound proof or verification response body (read it with get_finding_traffic first), never from memory or from the report text; the server checks each quote verbatim after whitespace normalization. If you cannot quote the proof, omit the quotes: the finding then stays unverified, which is acceptable. Do not raise poe_level to get a verified status."
+
+func wrapReportFindingProofHint(t actool.CoreTool) actool.CoreTool {
+	return &reportFindingProofHintTool{CoreTool: t}
+}
+
+type reportFindingProofHintTool struct {
+	actool.CoreTool
+}
+
+func (r *reportFindingProofHintTool) AcceptsRawInput() bool {
+	u, ok := r.CoreTool.(interface{ AcceptsRawInput() bool })
+	return ok && u.AcceptsRawInput()
+}
+
+func (r *reportFindingProofHintTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	res, err := r.CoreTool.Call(ctx, in, tc)
+	if err != nil || res.IsError {
+		return res, err
+	}
+	if !findingTrafficBindingEnabled() || trafficCaptureExplicitlyOff() {
+		return res, nil
+	}
+	return appendUnboundFindingProofHint(res), nil
+}
+
+func appendUnboundFindingProofHint(res actool.Result) actool.Result {
+	text := res.Flatten()
+	if !strings.HasPrefix(text, "finding recorded: ") {
+		return res
+	}
+	firstLine, jsonPart, ok := strings.Cut(text, "\n")
+	if !ok {
+		return res
+	}
+	dec := json.NewDecoder(strings.NewReader(jsonPart))
+	dec.UseNumber()
+	var payload map[string]any
+	if err := dec.Decode(&payload); err != nil || payload == nil {
+		return res
+	}
+	if !findingPayloadHasZeroTraffic(payload) {
+		return res
+	}
+	findingID := findingIDString(payload["finding_id"])
+	payload["proof_hint"] = unboundFindingProofHint(findingID)
+	updated, err := json.Marshal(payload)
+	if err != nil {
+		return res
+	}
+	return actool.Text(firstLine + "\n" + string(updated))
+}
+
+func findingPayloadHasZeroTraffic(payload map[string]any) bool {
+	if status, _ := payload["evidence_status"].(string); status == "bound" {
+		return false
+	}
+	if traffic, ok := payload["traffic"].(map[string]any); ok {
+		if bindings, ok := traffic["bindings"].([]any); ok && len(bindings) > 0 {
+			return false
+		}
+	}
+	if status, _ := payload["evidence_status"].(string); status == "not_bound" {
+		return true
+	}
+	if ids, ok := payload["traffic_ids"].([]any); ok && len(ids) > 0 {
+		return false
+	}
+	return true
+}
+
+func findingIDString(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case json.Number:
+		return strings.TrimSpace(x.String())
+	default:
+		return ""
+	}
+}
+
+func unboundFindingProofHint(findingID string) string {
+	if findingID != "" {
+		return fmt.Sprintf("No HTTP traffic proof is bound to finding_id=%s yet. Replay the minimal proof request through HTTP_PROXY (127.0.0.1:8788), look up the captured exchange with traffic_list (or traffic_search), and attach it via bind_finding_traffic(finding_id=%s, traffic_refs=[...]).", findingID, findingID)
+	}
+	return "No HTTP traffic proof is bound to this finding yet. Replay the minimal proof request through HTTP_PROXY (127.0.0.1:8788), look up the captured exchange with traffic_list (or traffic_search), and attach it via bind_finding_traffic."
+}

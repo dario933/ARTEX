@@ -193,6 +193,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 			Unlock:      unlock,
 			UnlockSkill: unlockSkill,
 			SkillIndex:  agent.SkillIndexBlock(skillNames),
+			SkillNames:  append([]string(nil), skillNames...),
 		}
 		return extra, def, cleanup
 	})

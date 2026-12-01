@@ -166,3 +166,25 @@ func TestToolRAGKeepsHarnessSkillAndDeferred(t *testing.T) {
 		t.Fatalf("k=1 exceeded: %v", n)
 	}
 }
+
+func TestToolRAGKeepsTrafficProofToolsAndExpandsSynonyms(t *testing.T) {
+	in := append(ragCatalog(20),
+		ragTool("traffic_list", "List recorded proxy exchanges"),
+		ragTool("traffic_get", "Read recorded exchange detail"),
+		ragTool("bind_finding_traffic", "Bind exchange id to a finding"),
+		ragTool("get_finding_traffic", "Read bound traffic for finding"),
+		ragTool("update_finding_report", "Update finding report"),
+		ragTool("tls_probe", "Inspect TLS cipher suites and HTTPS certificates", "host"),
+	)
+	// Query uses "ssl" synonym rather than "tls".
+	out, projected, err := projectTools("audit ssl handshake on target", in, toolRAGKeep(nil), 1, bm25Score)
+	if err != nil || !projected {
+		t.Fatalf("projected=%v err=%v", projected, err)
+	}
+	n := ragNames(out)
+	for _, want := range []string{"traffic_list", "traffic_get", "bind_finding_traffic", "get_finding_traffic", "update_finding_report", "tls_probe"} {
+		if !slices.Contains(n, want) {
+			t.Fatalf("expected %s retained in %v", want, n)
+		}
+	}
+}

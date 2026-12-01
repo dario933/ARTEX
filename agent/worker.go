@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -98,10 +99,13 @@ type Worker struct {
 	// maxTokensFn resolves the per-reply output cap in tokens, on the same
 	// per-run basis. nil or 0 = send no cap and let the endpoint decide.
 	maxTokensFn func() int
-	// lessonsBlock is the raw RSI evidence block. Empty = off. Execute() frames
-	// it with a per-run data envelope (field=lessons) and appends it after the
-	// rendered system prompt. The server renders the text from outcome records.
-	lessonsBlock string
+	// lessonsBlock is the raw RSI evidence block. Empty = off. SetLessonsBlock
+	// frames it once per Worker with a cryptographic data-envelope nonce
+	// (field=lessons) into framedLessons so every intent executed by this task's
+	// Worker shares identical prefix bytes. The server renders the text from
+	// outcome records.
+	lessonsBlock  string
+	framedLessons string
 }
 
 // WorkerSessionID returns the stable transcript key used by a worker intent.
@@ -155,10 +159,14 @@ func (w *Worker) maxTokens() int {
 // constraints get injected into the worker system prompt. nil = inject (default).
 func (w *Worker) SetConstraintInject(fn func() bool) { w.injectConstraints = fn }
 
-// SetLessonsBlock sets the raw RSI evidence block. Empty disables it. Execute()
-// frames it as data. The server renders it from outcome records; it is never
+// SetLessonsBlock sets the raw RSI evidence block. Empty disables it. The block
+// is framed as data once per Worker so sibling intents on the same task share an
+// identical prefix. The server renders it from outcome records; it is never
 // editable through the prompt UI.
-func (w *Worker) SetLessonsBlock(block string) { w.lessonsBlock = block }
+func (w *Worker) SetLessonsBlock(block string) {
+	w.lessonsBlock = block
+	w.framedLessons = frameLessonsBlock(block)
+}
 
 // wantConstraints reports whether constraint injection is enabled (default yes).
 func (w *Worker) wantConstraints() bool { return w.injectConstraints == nil || w.injectConstraints() }
@@ -409,6 +417,18 @@ func cachePrefixEnabled() bool {
 	return false
 }
 
+// workerStaticPart returns the role-static system prompt prefix shared by every
+// worker run with the same proxy/recording/dataDir configuration:
+// body + untrustedContentTail + workerTrafficBlock.
+// Custom DB prompts that reference {{.Now}} remain volatile inside staticPart.
+func workerStaticPart(proxyAddr, caCert, dataDir string) string {
+	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr()})
+	// caCert is present only when the recording MITM is on, which is exactly when
+	// the traffic_* tools are registered — so it gates the traffic-tool note.
+	// Optional finding guidance is added for every role after tool resolution.
+	return body + untrustedContentTail(body) + workerTrafficBlock(caCert != "")
+}
+
 // workerSystemParts splits workerSystem at the first per-intent volatile
 // segment (workerArtifactSpec(runDir)) without reordering any text:
 //   - staticPart  = body + untrustedContentTail + workerTrafficBlock
@@ -416,11 +436,7 @@ func cachePrefixEnabled() bool {
 //
 // Custom DB prompts that reference {{.Now}} remain volatile inside staticPart.
 func workerSystemParts(proxyAddr, caCert, dataDir, runDir string) (staticPart, dynamicHead string) {
-	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr()})
-	// caCert is present only when the recording MITM is on, which is exactly when
-	// the traffic_* tools are registered — so it gates the traffic-tool note.
-	// Optional finding guidance is added for every role after tool resolution.
-	staticPart = body + untrustedContentTail(body) + workerTrafficBlock(caCert != "")
+	staticPart = workerStaticPart(proxyAddr, caCert, dataDir)
 	dynamicHead = workerArtifactSpec(runDir) + noiseProfileBlock()
 	return staticPart, dynamicHead
 }
@@ -428,6 +444,74 @@ func workerSystemParts(proxyAddr, caCert, dataDir, runDir string) (staticPart, d
 func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
 	staticPart, dynamicHead := workerSystemParts(proxyAddr, caCert, dataDir, runDir)
 	return staticPart + dynamicHead
+}
+
+// workerPromptInputs holds the per-run sections assembled into a worker's system
+// prompt. Task-static sections are always ordered strictly ahead of per-intent
+// volatile sections (runDir, intent payload/id) so prefix-caching backends (such
+// as vLLM --enable-prefix-caching) reuse the full static + task-static KV prefix
+// across different intents of the same task.
+type workerPromptInputs struct {
+	proxyAddr     string
+	caCert        string
+	dataDir       string
+	runDir        string
+	noiseBlock    string
+	constraints   string
+	framedLessons string
+	intent        *db.Node
+	def           DeferredInfo
+	split         bool
+}
+
+// buildWorkerSystemPrompt assembles the worker's SystemPrompt segments and
+// DynamicBoundary with all static and task-static sections ahead of per-intent
+// dynamic fields.
+func buildWorkerSystemPrompt(in workerPromptInputs) (system []string, boundary int) {
+	staticPart := workerStaticPart(in.proxyAddr, in.caCert, in.dataDir)
+	intentBlock := ""
+	if in.intent != nil {
+		intentBlock = renderIntentTask(in.intent)
+	}
+	var dynamicTail strings.Builder
+	for _, section := range []string{
+		in.noiseBlock,
+		in.constraints,
+		in.framedLessons,
+		in.def.FindingGuidance,
+		in.def.SkillIndex,
+		workerArtifactSpec(in.runDir),
+		intentBlock,
+		"\n\nStart executing the intent above: do only it, produce only facts, assets, findings, stop when done.",
+	} {
+		if section == "" {
+			continue
+		}
+		if !strings.HasPrefix(section, "\n\n") {
+			dynamicTail.WriteString("\n\n")
+		}
+		dynamicTail.WriteString(section)
+	}
+	assembleDef := in.def
+	assembleDef.FindingGuidance = ""
+	assembleDef.SkillIndex = ""
+	if len(assembleDef.GlobalNames) > 0 {
+		sorted := append([]string(nil), assembleDef.GlobalNames...)
+		sort.Strings(sorted)
+		assembleDef.GlobalNames = sorted
+	}
+	return assembleWorkerSystem(staticPart, dynamicTail.String(), assembleDef, in.split)
+}
+
+// canonicalWorkerTools returns a fresh tool slice sorted deterministically by
+// tool name (preserving relative order on ties) so identical worker toolsets
+// always serialize in the exact same order across runs and intents.
+func canonicalWorkerTools(tools []actool.CoreTool) []actool.CoreTool {
+	out := append([]actool.CoreTool(nil), tools...)
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].Name() < out[j].Name()
+	})
+	return out
 }
 
 // assembleWorkerSystem builds the worker's SystemPrompt segments and
@@ -580,15 +664,12 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
 	workerEnv := newDataEnvelope()
 	overview := renderWorkerGraphOverview(tsx.graphOverviewData(), workerEnv)
-	staticPart, dynamicTail := workerSystemParts(w.proxyAddr, w.proxyCACert, w.workDir, runDir)
-	dynamicTail += frameLessonsBlock(w.lessonsBlock)
+	constraints := ""
 	if w.wantConstraints() {
-		dynamicTail += constraintBlock(ts) // inject the operation constraints (if any) into the system prompt; the worker strictly obeys them during execution
+		constraints = constraintBlock(ts) // inject the operation constraints (if any) into the system prompt; the worker strictly obeys them during execution
 	}
-	// intent block → launch instruction in the system tail; intent-anchored assets
-	// carry target-influenced fields (PageTitle, Description, etc.) and go into
-	// the launch user message inside workerEnv's data envelope (#124).
-	dynamicTail += renderIntentTask(intent)
+	// intent-anchored assets carry target-influenced fields (PageTitle, Description,
+	// etc.) and go into the launch user message inside workerEnv's data envelope (#124).
 	if as != nil {
 		if ids := intentAssetIDs(intent); len(ids) > 0 {
 			if assets, err := as.GetByIDs(ids); err == nil && len(assets) > 0 {
@@ -613,8 +694,23 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			}
 		}
 	}
-	dynamicTail += "\n\nStart executing the intent above: do only it, produce only facts, assets, findings, stop when done."
-	system, boundary := assembleWorkerSystem(staticPart, dynamicTail, def, cachePrefixEnabled())
+	system, boundary := buildWorkerSystemPrompt(workerPromptInputs{
+		proxyAddr:     w.proxyAddr,
+		caCert:        w.proxyCACert,
+		dataDir:       w.workDir,
+		runDir:        runDir,
+		noiseBlock:    noiseProfileBlock(),
+		constraints:   constraints,
+		framedLessons: w.framedLessons,
+		intent:        intent,
+		def:           def,
+		split:         cachePrefixEnabled(),
+	})
+	var deferredTools []string
+	if len(def.Deferred) > 0 {
+		deferredTools = append([]string(nil), def.Deferred...)
+		sort.Strings(deferredTools)
+	}
 	// The task-level deadline (injected via ctx) clamps this run's wall-clock budget +
 	// decides the wrap-up prompt (see taskclock.go).
 	tc := taskClockFrom(ctx)
@@ -627,8 +723,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		Provider:        w.prov,
 		SystemPrompt:    system,
 		DynamicBoundary: boundary,
-		Tools:           withWebFetch(ctx, tools, w.proxyAddr, w.proxyCACert),
-		DeferredTools:   def.Deferred,
+		Tools:           canonicalWorkerTools(withWebFetch(ctx, tools, w.proxyAddr, w.proxyCACert)),
+		DeferredTools:   deferredTools,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
 		// WebFetch (added to Tools above) goes through the recording proxy, so its

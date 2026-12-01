@@ -14,16 +14,10 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-// rsiLessonsMode reads the shadow-mode switch:
-//
-//	off (default)  no selection, no logging, no prompt change
-//	shadow         select lessons and log what would have been shown
-//	inject         select, log, and append the block to planner/worker prompts
-//
-// The flag is read per task-bundle build, so changing it needs a new task or a
-// task-agent invalidation, not a restart.
-func rsiLessonsMode() string {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_RSI_LESSONS"))) {
+const settingRSILessonsMode = "rsi_lessons_mode"
+
+func parseRSILessonsMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "shadow":
 		return "shadow"
 	case "inject":
@@ -33,13 +27,48 @@ func rsiLessonsMode() string {
 	}
 }
 
+// rsiLessonsMode reads the shadow-mode switch from ARTEX_RSI_LESSONS:
+//
+//	off (default)  no selection, no logging, no prompt change
+//	shadow         select lessons and log what would have been shown
+//	inject         select, log, and append the block to planner/worker prompts
+//
+// The flag is read per task-bundle build, so changing it needs a new task or a
+// task-agent invalidation, not a restart.
+func rsiLessonsMode() string {
+	return parseRSILessonsMode(os.Getenv("ARTEX_RSI_LESSONS"))
+}
+
+func resolveRSILessonsMode(envVal string, dbLookup func(string) (string, bool, error)) string {
+	if raw := strings.TrimSpace(envVal); raw != "" {
+		return parseRSILessonsMode(raw)
+	}
+	if dbLookup != nil {
+		if raw, ok, err := dbLookup(settingRSILessonsMode); err == nil && ok {
+			return parseRSILessonsMode(raw)
+		}
+	}
+	return "off"
+}
+
+// rsiLessonsMode resolves the effective mode for this server: ARTEX_RSI_LESSONS
+// takes precedence when set and non-empty; otherwise the Postgres settings key
+// "rsi_lessons_mode" is consulted. Defaults to "off" when neither is set.
+func (s *Server) rsiLessonsMode() string {
+	var lookup func(string) (string, bool, error)
+	if s != nil && s.m != nil && s.m.PG() != nil {
+		lookup = s.m.PG().GetSetting
+	}
+	return resolveRSILessonsMode(os.Getenv("ARTEX_RSI_LESSONS"), lookup)
+}
+
 // wireTaskLessons selects the lessons visible to a task and, in inject mode,
 // attaches the rendered block to the planner and worker. The block is
 // code-owned: it is appended after the rendered prompt and cannot be removed
 // by editing the prompt in the UI. Usage is logged in both modes so a later
 // comparison can tell which tasks saw which lessons.
 func (s *Server) wireTaskLessons(t *Task, wk *agent.Worker, pl *agent.Planner) {
-	mode := rsiLessonsMode()
+	mode := s.rsiLessonsMode()
 	if mode == "off" || t == nil {
 		return
 	}
@@ -85,7 +114,7 @@ func (s *Server) taskLessons(w http.ResponseWriter, r *http.Request) {
 	}
 	block, _ := db.RenderLessons(lessons, 1800)
 	writeJSON(w, 200, map[string]any{
-		"mode":    rsiLessonsMode(),
+		"mode":    s.rsiLessonsMode(),
 		"lessons": lessons,
 		"block":   block,
 		"count":   len(lessons),

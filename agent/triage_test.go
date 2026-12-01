@@ -308,3 +308,182 @@ func TestSetTriageMinConfidenceZeroRestoresDefault(t *testing.T) {
 		t.Fatal("0.5 must hit at the restored default")
 	}
 }
+
+func triageExistingWithNodes() []TriageCandidate {
+	return []TriageCandidate{
+		{FindingID: 98, NodeID: 501, VulnClass: "sqli", Severity: "high", Name: "SQL injection in search", Summary: "UNION SELECT dumps the Users table."},
+		{FindingID: 102, NodeID: 509, VulnClass: "xss", Severity: "medium", Name: "DOM XSS", Summary: "q is bound via innerHTML."},
+	}
+}
+
+func TestSystemOneClient_ChatCompletionsFallbackAndCaching(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			var (
+				mu             sync.Mutex
+				systemOneCalls int
+				chatCalls      int
+				lastChatBody   map[string]any
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if h := r.Header.Get("Authorization"); h != "Bearer testkey" {
+					t.Errorf("authorization header = %q, want Bearer testkey", h)
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/systemone"):
+					systemOneCalls++
+					w.WriteHeader(status)
+					_, _ = w.Write([]byte(`{"detail":"Not Found"}`))
+				case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+					chatCalls++
+					raw, _ := io.ReadAll(r.Body)
+					_ = json.Unmarshal(raw, &lastChatBody)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"choices": []map[string]any{
+							{"message": map[string]any{"content": `{"duplicate_of": 98, "confidence": 0.93}`}},
+						},
+					})
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			c := &SystemOneClient{BaseURL: srv.URL + "/v1", APIKey: "testkey", Model: "strata-mini"}
+			ans, err := c.Duplicate(context.Background(), triageCandidate(), triageExistingWithNodes())
+			if err != nil {
+				t.Fatalf("first Duplicate failed: %v", err)
+			}
+			if ans.DuplicateOf != 98 || ans.DuplicateOfNode != 501 || ans.Confidence != 0.93 {
+				t.Fatalf("first answer = %+v, want dup=98 node=501 conf=0.93", ans)
+			}
+			if systemOneCalls != 1 || chatCalls != 1 {
+				t.Fatalf("after first call: systemone=%d chat=%d, want 1/1", systemOneCalls, chatCalls)
+			}
+
+			// Verify OpenAI /chat/completions request shape.
+			if lastChatBody["model"] != "strata-mini" {
+				t.Fatalf("model = %v, want strata-mini", lastChatBody["model"])
+			}
+			if temp, _ := lastChatBody["temperature"].(float64); temp != 0 {
+				t.Fatalf("temperature = %v, want 0", lastChatBody["temperature"])
+			}
+			if maxTok, _ := lastChatBody["max_tokens"].(float64); maxTok != 128 {
+				t.Fatalf("max_tokens = %v, want 128", lastChatBody["max_tokens"])
+			}
+			rf, _ := lastChatBody["response_format"].(map[string]any)
+			if rf["type"] != "json_object" {
+				t.Fatalf("response_format = %v, want json_object", rf)
+			}
+			msgs, _ := lastChatBody["messages"].([]any)
+			if len(msgs) != 2 {
+				t.Fatalf("messages count = %d, want 2", len(msgs))
+			}
+			userMsg := msgs[1].(map[string]any)["content"].(string)
+			for _, want := range []string{"CANDIDATE FINDING", "[98]", "[102]", "98, 102"} {
+				if !strings.Contains(userMsg, want) {
+					t.Fatalf("user prompt missing %q:\n%s", want, userMsg)
+				}
+			}
+
+			// Second call must go straight to /chat/completions without hitting /systemone again.
+			ans2, err := c.Duplicate(context.Background(), triageCandidate(), triageExistingWithNodes())
+			if err != nil {
+				t.Fatalf("second Duplicate failed: %v", err)
+			}
+			if ans2.DuplicateOf != 98 || ans2.DuplicateOfNode != 501 {
+				t.Fatalf("second answer = %+v, want dup=98 node=501", ans2)
+			}
+			if systemOneCalls != 1 || chatCalls != 2 {
+				t.Fatalf("after second call: systemone=%d chat=%d, want 1/2 (cached fallback)", systemOneCalls, chatCalls)
+			}
+		})
+	}
+}
+
+func TestSystemOneClient_ChatCompletionsParsingVariants(t *testing.T) {
+	newChatServer := func(t *testing.T, content string) *httptest.Server {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/systemone") {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{"message": map[string]any{"content": content}},
+				},
+			})
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+
+	t.Run("distinct_zero", func(t *testing.T) {
+		srv := newChatServer(t, `{"duplicate_of": 0, "confidence": 0.87}`)
+		c := &SystemOneClient{BaseURL: srv.URL + "/v1", Model: "hyperqwen"}
+		ans, err := c.Duplicate(context.Background(), triageCandidate(), triageExistingWithNodes())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if ans.DuplicateOf != 0 || ans.DuplicateOfNode != 0 || ans.Confidence != 0.87 {
+			t.Fatalf("answer = %+v, want distinct @0.87", ans)
+		}
+	})
+
+	t.Run("think_tags_and_code_fence_and_clamp", func(t *testing.T) {
+		raw := "<think>\nComparing candidate against [98] and [102].\nSame SQLi endpoint.\n</think>\n```json\n{\"duplicate_of\": 98, \"confidence\": 1.4}\n```"
+		srv := newChatServer(t, raw)
+		c := &SystemOneClient{BaseURL: srv.URL + "/v1", Model: "hyperqwen"}
+		ans, err := c.Duplicate(context.Background(), triageCandidate(), triageExistingWithNodes())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if ans.DuplicateOf != 98 || ans.DuplicateOfNode != 501 || ans.Confidence != 1.0 {
+			t.Fatalf("answer = %+v, want dup=98 node=501 conf=1.0", ans)
+		}
+	})
+
+	t.Run("unknown_id_rejected_as_distinct", func(t *testing.T) {
+		srv := newChatServer(t, `{"duplicate_of": 777, "confidence": 0.99}`)
+		c := &SystemOneClient{BaseURL: srv.URL + "/v1", Model: "hyperqwen"}
+		ans, err := c.Duplicate(context.Background(), triageCandidate(), triageExistingWithNodes())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if ans.DuplicateOf != 0 || ans.DuplicateOfNode != 0 {
+			t.Fatalf("unknown id must read as distinct, got %+v", ans)
+		}
+	})
+
+	t.Run("malformed_json_errors", func(t *testing.T) {
+		srv := newChatServer(t, `not valid json at all`)
+		c := &SystemOneClient{BaseURL: srv.URL + "/v1", Model: "hyperqwen"}
+		if _, err := c.Duplicate(context.Background(), triageCandidate(), triageExistingWithNodes()); err == nil {
+			t.Fatal("expected error on malformed JSON so caller fails open")
+		}
+	})
+
+	t.Run("missing_duplicate_of_errors", func(t *testing.T) {
+		srv := newChatServer(t, `{"confidence": 0.9}`)
+		c := &SystemOneClient{BaseURL: srv.URL + "/v1", Model: "hyperqwen"}
+		if _, err := c.Duplicate(context.Background(), triageCandidate(), triageExistingWithNodes()); err == nil {
+			t.Fatal("expected error when duplicate_of is absent")
+		}
+	})
+
+	t.Run("negative_confidence_clamped", func(t *testing.T) {
+		srv := newChatServer(t, `{"duplicate_of": 102, "confidence": -0.5}`)
+		c := &SystemOneClient{BaseURL: srv.URL + "/v1", Model: "hyperqwen"}
+		ans, err := c.Duplicate(context.Background(), triageCandidate(), triageExistingWithNodes())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if ans.DuplicateOf != 102 || ans.DuplicateOfNode != 509 || ans.Confidence != 0 {
+			t.Fatalf("answer = %+v, want dup=102 node=509 conf=0", ans)
+		}
+	})
+}

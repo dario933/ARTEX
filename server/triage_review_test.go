@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 )
 
@@ -110,5 +113,143 @@ func TestTriageSettingsValidation(t *testing.T) {
 	}
 	if v, _ := got["triage_profile_id"].(float64); int64(v) != 0 {
 		t.Fatalf("GET settings triage_profile_id = %v, want 0", got["triage_profile_id"])
+	}
+}
+
+func TestTriageClientCacheReusesFallbackPure(t *testing.T) {
+	var systemOneCalls, chatCalls atomic.Int32
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/systemone"):
+			systemOneCalls.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			chatCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{"message": map[string]any{"content": `{"duplicate_of": 98, "confidence": 0.9}`}},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mock.Close()
+
+	u, err := url.Parse(mock.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(LLMPrivateEndpointsEnv, u.Host)
+
+	s := &Server{}
+	c1 := s.cachedTriageClient(77, mock.URL+"/v1", "hyperqwen", "sk-cache")
+	c2 := s.cachedTriageClient(77, mock.URL+"/v1", "hyperqwen", "sk-cache")
+	if c1 == nil || c2 == nil {
+		t.Fatalf("expected non-nil triage clients, got %v / %v", c1, c2)
+	}
+	if c1 != c2 {
+		t.Fatal("expected cachedTriageClient to return identical *agent.SystemOneClient for same key")
+	}
+
+	// Changing model or key produces a new client.
+	c3 := s.cachedTriageClient(77, mock.URL+"/v1", "strata-mini", "sk-cache")
+	if c3 == nil || c3 == c1 {
+		t.Fatal("expected distinct cached client when model changes")
+	}
+
+	cand := agent.TriageCandidate{VulnClass: "sqli", Severity: "high", Name: "SQLi", Summary: "GET /api/items?q= injectable"}
+	existing := []agent.TriageCandidate{{FindingID: 98, NodeID: 501, VulnClass: "sqli", Severity: "high", Name: "SQLi", Summary: "GET /api/items?q= injectable"}}
+	if ans, err := c1.Duplicate(context.Background(), cand, existing); err != nil || ans.DuplicateOf != 98 || ans.DuplicateOfNode != 501 {
+		t.Fatalf("first Duplicate = %+v, err=%v", ans, err)
+	}
+	// Fetching again from cache keeps the /chat/completions fallback without another 404.
+	if ans, err := s.cachedTriageClient(77, mock.URL+"/v1", "hyperqwen", "sk-cache").Duplicate(context.Background(), cand, existing); err != nil || ans.DuplicateOf != 98 || ans.DuplicateOfNode != 501 {
+		t.Fatalf("second Duplicate = %+v, err=%v", ans, err)
+	}
+	if gotSys, gotChat := systemOneCalls.Load(), chatCalls.Load(); gotSys != 1 || gotChat != 2 {
+		t.Fatalf("calls = systemone:%d chat:%d, want 1/2", gotSys, gotChat)
+	}
+
+	// Removing host from allow-list invalidates cache lookup and refuses endpoint.
+	t.Setenv(LLMPrivateEndpointsEnv, "")
+	if refused := s.cachedTriageClient(77, mock.URL+"/v1", "hyperqwen", "sk-cache"); refused != nil {
+		t.Fatal("expected nil triage client when allow-list no longer permits host")
+	}
+}
+
+func TestTriageClientCachesFallbackStateAcrossCalls(t *testing.T) {
+	skipWithoutDSN(t)
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	var systemOneCalls, chatCalls atomic.Int32
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/systemone"):
+			systemOneCalls.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			chatCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{"message": map[string]any{"content": `{"duplicate_of": 98, "confidence": 0.9}`}},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mock.Close()
+
+	u, err := url.Parse(mock.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(LLMPrivateEndpointsEnv, u.Host)
+
+	pid, err := m.pg.SaveProfile(&db.LLMProfile{
+		Name:    "triage-cache-test",
+		Format:  "openai",
+		BaseURL: mock.URL + "/v1",
+		Model:   "hyperqwen",
+		APIKey:  "sk-cache",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = m.pg.Exec(`DELETE FROM settings WHERE key=$1`, settingTriageProfile)
+		_ = m.pg.DeleteProfile(pid)
+	})
+	if err := m.pg.SetSetting(settingTriageProfile, strconv.FormatInt(pid, 10)); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &Server{m: m}
+	c1 := s.triageClient()
+	c2 := s.triageClient()
+	if c1 == nil || c2 == nil {
+		t.Fatalf("expected non-nil triage clients, got %v / %v", c1, c2)
+	}
+	if c1 != c2 {
+		t.Fatal("expected triageClient() to reuse cached *agent.SystemOneClient for identical profile config")
+	}
+
+	cand := agent.TriageCandidate{VulnClass: "sqli", Severity: "high", Name: "SQLi", Summary: "GET /api/items?q= injectable"}
+	existing := []agent.TriageCandidate{{FindingID: 98, NodeID: 501, VulnClass: "sqli", Severity: "high", Name: "SQLi", Summary: "GET /api/items?q= injectable"}}
+	ans1, err := c1.Duplicate(context.Background(), cand, existing)
+	if err != nil || ans1.DuplicateOf != 98 || ans1.DuplicateOfNode != 501 {
+		t.Fatalf("first Duplicate = %+v, err=%v", ans1, err)
+	}
+	ans2, err := s.triageClient().Duplicate(context.Background(), cand, existing)
+	if err != nil || ans2.DuplicateOf != 98 || ans2.DuplicateOfNode != 501 {
+		t.Fatalf("second Duplicate = %+v, err=%v", ans2, err)
+	}
+	if gotSys, gotChat := systemOneCalls.Load(), chatCalls.Load(); gotSys != 1 || gotChat != 2 {
+		t.Fatalf("calls = systemone:%d chat:%d, want 1/2 (cached fallback across triageClient() calls)", gotSys, gotChat)
 	}
 }

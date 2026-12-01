@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"iter"
 	"log"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -262,6 +263,15 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 // the caller. If failover switches profiles, the change takes effect on the next
 // agent run (a fresh Session is built per run in captureRun).
 func (r *taskLLMRuntime) activeCfg() (agent.Config, bool) {
+	if r == nil || r.s == nil {
+		return agent.Config{}, false
+	}
+	if r.s.m == nil || r.s.m.pg == nil {
+		if _, cfg, ok := r.s.globalProvider(); ok {
+			return cfg, true
+		}
+		return agent.Config{}, false
+	}
 	taskNum, err := parseTaskID(r.taskID)
 	if err != nil {
 		return agent.Config{}, false
@@ -291,11 +301,65 @@ func (r *taskLLMRuntime) nonStreaming() bool {
 	return ok && !cfg.Stream
 }
 
-// maxTokens returns the currently-active source's per-reply output cap.
-// Unresolvable → 0, i.e. send no cap, matching the pre-setting behaviour.
+// roleMaxTokensEnvPrefix is the environment variable prefix for optional
+// per-role output token budget ceilings (e.g. ARTEX_MAX_TOKENS_GOALS,
+// ARTEX_MAX_TOKENS_PLANNER, ARTEX_MAX_TOKENS_WORKER, ARTEX_MAX_TOKENS_REPORTER,
+// ARTEX_MAX_TOKENS_MAINAGENT, ARTEX_MAX_TOKENS_RETESTER).
+const roleMaxTokensEnvPrefix = "ARTEX_MAX_TOKENS_"
+
+// roleMaxTokensEnv parses ARTEX_MAX_TOKENS_<ROLE> as a positive integer.
+// Unset, empty, non-numeric, or <= 0 values return 0 (no override).
+func roleMaxTokensEnv(agentKey string) int {
+	role := strings.TrimSpace(agentKey)
+	if role == "" {
+		return 0
+	}
+	var b strings.Builder
+	b.Grow(len(roleMaxTokensEnvPrefix) + len(role))
+	b.WriteString(roleMaxTokensEnvPrefix)
+	for i := 0; i < len(role); i++ {
+		c := role[i]
+		switch {
+		case c >= 'a' && c <= 'z':
+			b.WriteByte(c - ('a' - 'A'))
+		case (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'):
+			b.WriteByte(c)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	raw := strings.TrimSpace(os.Getenv(b.String()))
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+// applyRoleMaxTokens applies an optional per-role ceiling to profileMaxTokens:
+//   - when ARTEX_MAX_TOKENS_<ROLE> is unset or invalid (<= 0): returns profileMaxTokens unchanged.
+//   - when set (> 0) and profileMaxTokens > 0: returns min(profileMaxTokens, roleCap).
+//   - when set (> 0) and profileMaxTokens <= 0: returns roleCap.
+func applyRoleMaxTokens(agentKey string, profileMaxTokens int) int {
+	roleCap := roleMaxTokensEnv(agentKey)
+	if roleCap <= 0 {
+		return profileMaxTokens
+	}
+	if profileMaxTokens > 0 && profileMaxTokens < roleCap {
+		return profileMaxTokens
+	}
+	return roleCap
+}
+
+// maxTokens returns the currently-active source's per-reply output cap,
+// optionally capped by ARTEX_MAX_TOKENS_<ROLE>.
+// Unresolvable with no role override → 0, i.e. send no cap, matching the pre-setting behaviour.
 func (r *taskLLMRuntime) maxTokens() int {
 	cfg, _ := r.activeCfg() // zero value 0 when no configuration resolves
-	return cfg.MaxTokens
+	return applyRoleMaxTokens(r.agentKey, cfg.MaxTokens)
 }
 
 func parseTaskID(id string) (int64, error) {
@@ -725,6 +789,9 @@ func (r *taskLLMRuntime) CompactionWindow() int {
 // returned id is the binding's profile, used to key breaker health when the
 // returned provider is not the Pool.
 func (s *Server) agentBindingProvider(agentKey string) (llm.Provider, agent.Config, int64, bool) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return nil, agent.Config{}, 0, false
+	}
 	id := s.effectiveProfileForAgent(agentKey, nil)
 	if id == nil {
 		return nil, agent.Config{}, 0, false

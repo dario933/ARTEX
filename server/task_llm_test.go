@@ -13,6 +13,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -797,4 +798,221 @@ func TestTaskLLMStreamDoesNotRetryEmbedded400(t *testing.T) {
 	if prov.calls != 1 {
 		t.Fatalf("embedded 400 was retried: calls=%d, want 1", prov.calls)
 	}
+}
+
+func TestTaskLLMMaxTokensRoleOverrides(t *testing.T) {
+	// Not parallel: mutates process environment via t.Setenv.
+	allRoles := []struct {
+		key string
+		env string
+	}{
+		{"goals", "ARTEX_MAX_TOKENS_GOALS"},
+		{"planner", "ARTEX_MAX_TOKENS_PLANNER"},
+		{"worker", "ARTEX_MAX_TOKENS_WORKER"},
+		{"reporter", "ARTEX_MAX_TOKENS_REPORTER"},
+		{"mainagent", "ARTEX_MAX_TOKENS_MAINAGENT"},
+		{"retester", "ARTEX_MAX_TOKENS_RETESTER"},
+	}
+	for _, r := range allRoles {
+		t.Setenv(r.env, "")
+	}
+
+	// 1. Unset env preserves profile max_tokens 100% (both 0 and >0).
+	for _, r := range allRoles {
+		if got := applyRoleMaxTokens(r.key, 0); got != 0 {
+			t.Fatalf("%s unset + profile=0: got %d, want 0", r.key, got)
+		}
+		if got := applyRoleMaxTokens(r.key, 4096); got != 4096 {
+			t.Fatalf("%s unset + profile=4096: got %d, want 4096", r.key, got)
+		}
+	}
+
+	// 2. Invalid / non-positive values are ignored and preserve profile value.
+	for _, bad := range []string{"0", "-128", "not-a-number", "  "} {
+		t.Setenv("ARTEX_MAX_TOKENS_WORKER", bad)
+		if got := applyRoleMaxTokens("worker", 4096); got != 4096 {
+			t.Fatalf("invalid env %q + profile=4096: got %d, want 4096", bad, got)
+		}
+		if got := applyRoleMaxTokens("worker", 0); got != 0 {
+			t.Fatalf("invalid env %q + profile=0: got %d, want 0", bad, got)
+		}
+	}
+
+	// 3. Ceiling semantics across all supported roles.
+	for i, r := range allRoles {
+		capVal := 1024 + i*256
+		t.Setenv(r.env, fmt.Sprintf("%d", capVal))
+
+		// profile == 0 -> use roleCap.
+		if got := applyRoleMaxTokens(r.key, 0); got != capVal {
+			t.Fatalf("%s profile=0 cap=%d: got %d, want %d", r.key, capVal, got, capVal)
+		}
+		// profile > roleCap -> min(profile, roleCap) == roleCap.
+		if got := applyRoleMaxTokens(r.key, capVal+4096); got != capVal {
+			t.Fatalf("%s profile=%d cap=%d: got %d, want %d", r.key, capVal+4096, capVal, got, capVal)
+		}
+		// profile < roleCap -> min(profile, roleCap) == profile.
+		if got := applyRoleMaxTokens(r.key, capVal-256); got != capVal-256 {
+			t.Fatalf("%s profile=%d cap=%d: got %d, want %d", r.key, capVal-256, capVal, got, capVal-256)
+		}
+	}
+
+	// 4. End-to-end through taskLLMRuntime.maxTokens() with active global config.
+	t.Setenv("ARTEX_MAX_TOKENS_GOALS", "1536")
+	t.Setenv("ARTEX_MAX_TOKENS_PLANNER", "8192")
+	t.Setenv("ARTEX_MAX_TOKENS_WORKER", "")
+
+	s := &Server{
+		llmOn:   true,
+		llmProv: &scriptedLLMProvider{},
+		llmCfg:  agent.Config{MaxTokens: 4096},
+	}
+	if got := (&taskLLMRuntime{s: s, taskID: "1", agentKey: "goals"}).maxTokens(); got != 1536 {
+		t.Fatalf("goals runtime maxTokens = %d, want 1536 (min(4096, 1536))", got)
+	}
+	if got := (&taskLLMRuntime{s: s, taskID: "1", agentKey: "planner"}).maxTokens(); got != 4096 {
+		t.Fatalf("planner runtime maxTokens = %d, want 4096 (min(4096, 8192))", got)
+	}
+	if got := (&taskLLMRuntime{s: s, taskID: "1", agentKey: "worker"}).maxTokens(); got != 4096 {
+		t.Fatalf("worker runtime maxTokens = %d, want 4096 (unset env)", got)
+	}
+
+	// Profile has max_tokens == 0 -> roleCap applies directly.
+	s.llmCfg.MaxTokens = 0
+	if got := (&taskLLMRuntime{s: s, taskID: "1", agentKey: "goals"}).maxTokens(); got != 1536 {
+		t.Fatalf("goals runtime (profile=0) maxTokens = %d, want 1536", got)
+	}
+	if got := (&taskLLMRuntime{s: s, taskID: "1", agentKey: "worker"}).maxTokens(); got != 0 {
+		t.Fatalf("worker runtime (profile=0, unset env) maxTokens = %d, want 0", got)
+	}
+}
+
+// TestPoolBindingFailoverToDefaultProfile verifies that an agent bound to a
+// dedicated profile (e.g. goals/reporter bound to Profile 4 STRATA 5080) cleanly
+// fails over to the priority-0 default profile (Profile 3) through the binding
+// pool when Profile 4 fails, is busy (429/503), or has an open circuit breaker.
+func TestPoolBindingFailoverToDefaultProfile(t *testing.T) {
+	resetLLMFailStreaksForTest()
+	defer withZeroRetryBackoff()()
+
+	// agentBindingProvider without PG safely returns ok=false (no panic).
+	if prov, _, id, ok := (&Server{}).agentBindingProvider("goals"); ok || prov != nil || id != 0 {
+		t.Fatalf("empty Server.agentBindingProvider = (%v, %d, %v), want (nil, 0, false)", prov, id, ok)
+	}
+
+	// Construct the exact member chain poolChain builds for a bound Profile 4
+	// (RankActive) with Profile 3 as the priority-0 default fallback (RankActive-1).
+	buildBindingPool := func(reg *llmpool.Registry, p4, p3 llm.Provider) *llmpool.Pool {
+		return llmpool.New([]*llmpool.Member{
+			{ID: 4, Name: "STRATA-5080", Model: "strata-5080", Format: "openai", Priority: 0, Active: false, Rank: llmpool.RankActive, WindowTokens: 131072, Prov: p4},
+			{ID: 3, Name: "default-p3", Model: "default-model", Format: "openai", Priority: 0, Active: true, Rank: llmpool.RankActive - 1, WindowTokens: 131072, Prov: p3},
+		}, reg)
+	}
+
+	makeHooks := func(pool *llmpool.Pool, reg *llmpool.Registry) taskLLMStreamHooks {
+		return taskLLMStreamHooks{
+			current: func(context.Context) (taskLLMSelection, error) {
+				return taskLLMSelection{
+					provider:        pool,
+					healthProfileID: healthIDFor(pool, 4), // must be 0 so Pool owns health recording
+				}, nil
+			},
+			recordHealth: func(ctx context.Context, profileID int64, stream, committed bool, err error) {
+				if profileID != 0 {
+					reg.RecordCall(ctx, profileID, stream, committed, err)
+				}
+			},
+		}
+	}
+
+	t.Run("stream_busy_429_fails_over_to_default_profile3", func(t *testing.T) {
+		reg := llmpool.NewRegistry(nil, nil)
+		p4 := &scriptedLLMProvider{err: errors.New("openai: status 429: server busy")}
+		p3 := &scriptedLLMProvider{events: []llm.StreamEvent{
+			{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 10}},
+			{Type: llm.SETextDelta, Text: "served-by-profile-3"},
+			{Type: llm.SEMessageDelta, StopReason: "end_turn", Usage: llm.Usage{OutputTokens: 5}},
+		}}
+		pool := buildBindingPool(reg, p4, p3)
+		if hid := healthIDFor(pool, 4); hid != 0 {
+			t.Fatalf("healthIDFor(pool, 4) = %d, want 0", hid)
+		}
+
+		events, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "42", llm.CompletionRequest{}, makeHooks(pool, reg)))
+		if err != nil {
+			t.Fatalf("stream failed despite healthy fallback Profile 3: %v", err)
+		}
+		if p4.calls != 1 || p3.calls != 1 {
+			t.Fatalf("calls p4=%d p3=%d, want 1/1", p4.calls, p3.calls)
+		}
+		if len(events) < 2 || events[1].Text != "served-by-profile-3" {
+			t.Fatalf("unexpected fallback events: %+v", events)
+		}
+		// Pool recorded exactly 1 failure on Profile 4 (no double-record) and clean state on Profile 3.
+		if st4 := reg.Get(4); st4.Fails != 1 {
+			t.Fatalf("profile 4 fails = %d, want 1", st4.Fails)
+		}
+		if st3 := reg.Get(3); st3.Fails != 0 {
+			t.Fatalf("profile 3 fails = %d, want 0", st3.Fails)
+		}
+	})
+
+	t.Run("complete_503_fails_over_to_default_profile3", func(t *testing.T) {
+		reg := llmpool.NewRegistry(nil, nil)
+		p4 := &scriptedLLMProvider{err: errors.New("openai: status 503: service unavailable")}
+		p3 := &scriptedLLMProvider{events: []llm.StreamEvent{
+			{Type: llm.SETextDelta, Text: "complete-fallback-p3"},
+			{Type: llm.SEMessageDelta, StopReason: "end_turn"},
+		}}
+		pool := buildBindingPool(reg, p4, p3)
+
+		msg, sr, _, err := completeTaskLLM(context.Background(), "42", llm.CompletionRequest{}, makeHooks(pool, reg))
+		if err != nil {
+			t.Fatalf("complete failed despite healthy fallback Profile 3: %v", err)
+		}
+		if p4.calls != 1 || p3.calls != 1 {
+			t.Fatalf("calls p4=%d p3=%d, want 1/1", p4.calls, p3.calls)
+		}
+		if sr != "end_turn" || msg.Text() != "complete-fallback-p3" {
+			t.Fatalf("got (%q, %q), want (complete-fallback-p3, end_turn)", msg.Text(), sr)
+		}
+	})
+
+	t.Run("open_breaker_on_profile4_routes_directly_to_profile3", func(t *testing.T) {
+		reg := llmpool.NewRegistry(nil, nil)
+		// Trip Profile 4's circuit breaker with a cooling window.
+		reg.Restore(4, llmpool.State{Fails: 3, Trips: 1, OpenUntil: time.Now().Add(time.Minute)})
+		p4 := &scriptedLLMProvider{events: []llm.StreamEvent{{Type: llm.SETextDelta, Text: "should-not-hit-p4"}}}
+		p3 := &scriptedLLMProvider{events: []llm.StreamEvent{{Type: llm.SETextDelta, Text: "direct-p3"}}}
+		pool := buildBindingPool(reg, p4, p3)
+
+		events, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "42", llm.CompletionRequest{}, makeHooks(pool, reg)))
+		if err != nil {
+			t.Fatalf("stream failed with open Profile 4 breaker: %v", err)
+		}
+		if p4.calls != 0 || p3.calls != 1 {
+			t.Fatalf("calls p4=%d p3=%d, want 0/1 (Profile 4 skipped while cooling)", p4.calls, p3.calls)
+		}
+		if len(events) != 1 || events[0].Text != "direct-p3" {
+			t.Fatalf("unexpected events: %+v", events)
+		}
+	})
+
+	t.Run("healthy_profile4_handles_request_without_hitting_profile3", func(t *testing.T) {
+		reg := llmpool.NewRegistry(nil, nil)
+		p4 := &scriptedLLMProvider{events: []llm.StreamEvent{{Type: llm.SETextDelta, Text: "served-by-p4"}}}
+		p3 := &scriptedLLMProvider{events: []llm.StreamEvent{{Type: llm.SETextDelta, Text: "unused-p3"}}}
+		pool := buildBindingPool(reg, p4, p3)
+
+		events, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "42", llm.CompletionRequest{}, makeHooks(pool, reg)))
+		if err != nil {
+			t.Fatalf("stream failed on healthy Profile 4: %v", err)
+		}
+		if p4.calls != 1 || p3.calls != 0 {
+			t.Fatalf("calls p4=%d p3=%d, want 1/0", p4.calls, p3.calls)
+		}
+		if len(events) != 1 || events[0].Text != "served-by-p4" {
+			t.Fatalf("unexpected events: %+v", events)
+		}
+	})
 }

@@ -31,6 +31,8 @@ var toolRAGCore = map[string]bool{
 	"record_fact": true, "insert_assets": true, "report_finding": true, "list_findings": true,
 	"graph_overview": true, "node_detail": true, "add_intent": true, "steer_work": true,
 	"ask_operator": true, "prove_goal": true, "goal_met": true, "list_assets": true,
+	"traffic_list": true, "traffic_get": true, "bind_finding_traffic": true,
+	"get_finding_traffic": true, "update_finding_report": true,
 }
 
 type toolQueryKey struct{}
@@ -129,7 +131,7 @@ func bm25Score(query string, tools []actool.CoreTool) ([]float64, error) {
 	scores := make([]float64, len(tools))
 	n := float64(len(tools))
 	avg, seen := math.Max(total/math.Max(n, 1), 1), map[string]bool{}
-	for _, q := range tokenize(query) {
+	for _, q := range expandQueryTokens(tokenize(query)) {
 		if seen[q] || df[q] == 0 {
 			continue
 		}
@@ -142,6 +144,35 @@ func bm25Score(query string, tools []actool.CoreTool) ([]float64, error) {
 		}
 	}
 	return scores, nil
+}
+
+var toolRAGSynonyms = map[string][]string{
+	"wordpress":  {"wp", "cms"},
+	"wp":         {"wordpress"},
+	"tls":        {"ssl", "cert", "https"},
+	"ssl":        {"tls", "cert", "https"},
+	"http":       {"web", "traffic", "proxy", "url"},
+	"https":      {"http", "tls", "web"},
+	"proxy":      {"traffic", "http", "replay"},
+	"vuln":       {"finding", "security"},
+	"sqli":       {"sql", "injection"},
+	"subdomain":  {"dns", "asset", "host"},
+	"k8s":        {"kubernetes", "kube", "pod"},
+	"kubernetes": {"k8s", "kube"},
+	"graphql":    {"api", "endpoint"},
+	"openapi":    {"api", "swagger"},
+	"supabase":   {"baas", "postgrest", "api"},
+}
+
+func expandQueryTokens(tokens []string) []string {
+	out := make([]string, 0, len(tokens)*2)
+	for _, t := range tokens {
+		out = append(out, t)
+		if syns, ok := toolRAGSynonyms[t]; ok {
+			out = append(out, syns...)
+		}
+	}
+	return out
 }
 
 // tokenize lowercases and splits on non-alphanumerics ("sql_injection" → sql, injection).

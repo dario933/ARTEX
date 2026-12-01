@@ -114,12 +114,17 @@ type TriageClient interface {
 }
 
 // SystemOneClient is a TriageClient over a decision-model endpoint. BaseURL is the
-// OpenAI-style base ("https://host:8088/v1"); "/systemone" is appended.
+// OpenAI-style base ("https://host:8088/v1"); "/systemone" is tried first, and on
+// HTTP 404/405/501 the client automatically flips to OpenAI "/chat/completions"
+// JSON mode so standard OpenAI-compatible servers (vLLM, STRATA, etc.) work.
 type SystemOneClient struct {
-	BaseURL string
-	APIKey  string
-	Model   string
-	HTTP    *http.Client
+	BaseURL            string
+	APIKey             string
+	Model              string
+	HTTP               *http.Client
+	UseChatCompletions bool
+
+	useChatFallback atomic.Bool
 }
 
 // Таймаут запроса к decider. замер: латентность 0.26-0.57 с при ширине до 11 и 1.29 с на 29
@@ -144,6 +149,9 @@ func (c *SystemOneClient) Duplicate(ctx context.Context, cand TriageCandidate, e
 	}
 	if len(existing) == 0 || strings.TrimSpace(cand.Summary) == "" {
 		return DuplicateAnswer{}, nil
+	}
+	if c.UseChatCompletions || c.useChatFallback.Load() {
+		return c.duplicateViaChat(ctx, cand, existing)
 	}
 	body, err := json.Marshal(map[string]any{
 		"model": c.Model,
@@ -180,6 +188,11 @@ func (c *SystemOneClient) Duplicate(ctx context.Context, cand TriageCandidate, e
 	if err != nil {
 		return DuplicateAnswer{}, err
 	}
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented {
+		c.useChatFallback.Store(true)
+		log.Printf("[triage] /systemone returned %d; switching to /chat/completions fallback", resp.StatusCode)
+		return c.duplicateViaChat(ctx, cand, existing)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return DuplicateAnswer{}, fmt.Errorf("triage: status %d: %s", resp.StatusCode, triageFirstLine(raw))
 	}
@@ -187,7 +200,145 @@ func (c *SystemOneClient) Duplicate(ctx context.Context, cand TriageCandidate, e
 	for _, e := range existing {
 		ids[e.FindingID] = true
 	}
-	return parseDuplicateAnswer(raw, ids)
+	ans, err := parseDuplicateAnswer(raw, ids)
+	if err != nil {
+		return DuplicateAnswer{}, err
+	}
+	return withNodeID(ans, existing), nil
+}
+
+const duplicateChatSystemPrompt = "You are a security finding deduplication classifier. " +
+	"Determine whether the CANDIDATE FINDING is the same defect (same endpoint, same parameter, same root cause) as one of the REGISTERED FINDINGS. " +
+	"Reply ONLY with a strict JSON object: {\"duplicate_of\": <integer>, \"confidence\": <number>}. " +
+	"Set duplicate_of to 0 if the candidate is genuinely distinct (even if it shares the same vulnerability class), or to the exact integer ID of the matching registered finding. " +
+	"Set confidence to a float in [0.0, 1.0]."
+
+func buildChatDuplicateUserPrompt(cand TriageCandidate, existing []TriageCandidate) string {
+	ids := make([]string, 0, len(existing))
+	for _, e := range existing {
+		ids = append(ids, strconv.FormatInt(e.FindingID, 10))
+	}
+	state := buildDuplicateState(cand, existing)
+	var b strings.Builder
+	b.WriteString(state)
+	if !strings.HasSuffix(state, "\n") {
+		b.WriteByte('\n')
+	}
+	fmt.Fprintf(&b, "\nValid duplicate_of values: 0 (distinct) or one of [%s]. Return strict JSON {\"duplicate_of\": <int>, \"confidence\": <0.0..1.0>}.",
+		strings.Join(ids, ", "))
+	return b.String()
+}
+
+func (c *SystemOneClient) duplicateViaChat(ctx context.Context, cand TriageCandidate, existing []TriageCandidate) (DuplicateAnswer, error) {
+	body, err := json.Marshal(map[string]any{
+		"model":       c.Model,
+		"temperature": 0,
+		"max_tokens":  128,
+		"response_format": map[string]any{
+			"type": "json_object",
+		},
+		"messages": []map[string]string{
+			{"role": "system", "content": duplicateChatSystemPrompt},
+			{"role": "user", "content": buildChatDuplicateUserPrompt(cand, existing)},
+		},
+	})
+	if err != nil {
+		return DuplicateAnswer{}, err
+	}
+	url := strings.TrimRight(c.BaseURL, "/") + "/chat/completions"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return DuplicateAnswer{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if c.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	}
+	resp, err := c.http().Do(req)
+	if err != nil {
+		return DuplicateAnswer{}, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return DuplicateAnswer{}, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return DuplicateAnswer{}, fmt.Errorf("triage: chat status %d: %s", resp.StatusCode, triageFirstLine(raw))
+	}
+	return parseChatDuplicateAnswer(raw, existing)
+}
+
+var thinkBlockRe = regexp.MustCompile(`(?is)<think>.*?</think>`)
+
+func stripChatJSONDecorations(s string) string {
+	s = thinkBlockRe.ReplaceAllString(s, "")
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "```") {
+		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+			s = s[nl+1:]
+		} else {
+			s = strings.TrimPrefix(s, "```")
+		}
+		if end := strings.LastIndex(s, "```"); end >= 0 {
+			s = s[:end]
+		}
+		s = strings.TrimSpace(s)
+	}
+	return s
+}
+
+func parseChatDuplicateAnswer(raw []byte, existing []TriageCandidate) (DuplicateAnswer, error) {
+	var resp struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return DuplicateAnswer{}, fmt.Errorf("triage: bad chat response json: %w", err)
+	}
+	if len(resp.Choices) == 0 {
+		return DuplicateAnswer{}, fmt.Errorf("triage: chat response has no choices")
+	}
+	content := stripChatJSONDecorations(resp.Choices[0].Message.Content)
+	if content == "" {
+		return DuplicateAnswer{}, fmt.Errorf("triage: empty chat response content")
+	}
+	var verdict struct {
+		DuplicateOf *int64   `json:"duplicate_of"`
+		Confidence  *float64 `json:"confidence"`
+	}
+	if err := json.Unmarshal([]byte(content), &verdict); err != nil {
+		return DuplicateAnswer{}, fmt.Errorf("triage: bad chat verdict json: %w", err)
+	}
+	if verdict.DuplicateOf == nil {
+		return DuplicateAnswer{}, fmt.Errorf("triage: chat verdict missing duplicate_of")
+	}
+	conf := 0.0
+	if verdict.Confidence != nil {
+		conf = *verdict.Confidence
+	}
+	if math.IsNaN(conf) || math.IsInf(conf, 0) || conf < 0 {
+		conf = 0
+	} else if conf > 1 {
+		conf = 1
+	}
+	dupID := *verdict.DuplicateOf
+	if dupID == 0 {
+		return DuplicateAnswer{Confidence: conf}, nil
+	}
+	for _, e := range existing {
+		if e.FindingID == dupID && dupID > 0 {
+			return DuplicateAnswer{
+				DuplicateOf:     dupID,
+				DuplicateOfNode: e.NodeID,
+				Confidence:      conf,
+			}, nil
+		}
+	}
+	return DuplicateAnswer{Confidence: conf}, nil
 }
 
 const duplicateInstructions = "The CANDIDATE finding is new. Decide whether it is the SAME defect as one of " +
