@@ -19,6 +19,8 @@ Apps on Base44/Supabase/Firebase expose a generated data API in front of the dat
 ### 1. Identify the platform and the key
 
 - [ ] Fingerprint: response headers, `/api/apps/<id>`, `supabase.co`, `firebaseio.com`, `base44`, `*.vercel.app` function routes, `__NEXT_DATA__`, source maps.
+- [ ] Run baked Playwright proxy harvester + custom BaaS templates first (records all requests to ARTEX traffic store):
+  `spa-recon --url <URL> --click-nav --out spa.json` and `nuclei -u <URL> -t /opt/nuclei-custom/baas-base44-anon-entities.yaml -t /opt/nuclei-custom/baas-supabase-postgrest-open.yaml -t /opt/nuclei-custom/cors-credentials-reflection.yaml`.
 - [ ] Pull JS bundles and grep for: `apiKey`, `anonKey`, `supabaseUrl`, `appId`, `base44`, `functions.invoke`, `serviceKey`, `sk_`, `eyJ` (JWT).
 - [ ] Decode any JWT found: `iss`, `aud`, `role`, `exp`, `ref`. A `role: anon` JWT is the normal public key; a `role: service_role` is a critical exposure.
 

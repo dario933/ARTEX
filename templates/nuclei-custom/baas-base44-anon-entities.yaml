@@ -1,0 +1,30 @@
+id: artex-baas-anon-entities
+
+info:
+  name: Anonymous BaaS Entity Endpoint Exposure
+  author: artex
+  severity: medium
+  description: Detects publicly readable Base44/BaaS entity listing or count endpoints returning JSON without authentication.
+  tags: baas,base44,api,exposure,artex
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/entities/User/list"
+      - "{{BaseURL}}/entities/User/count"
+      - "{{BaseURL}}/entities/NewsletterSubscriber/count"
+      - "{{BaseURL}}/api/entities"
+    stop-at-first-match: false
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: header
+        words:
+          - "application/json"
+      - type: regex
+        part: body
+        regex:
+          - '^\s*(\[|\{\s*"(count|items|data|results|rows)")'

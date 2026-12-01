@@ -1,0 +1,37 @@
+id: artex-openapi-swagger-exposed
+
+info:
+  name: Public OpenAPI / Swagger Specification Exposed
+  author: artex
+  severity: info
+  description: Detects publicly readable OpenAPI/Swagger JSON specifications suitable for schema-driven testing with schemathesis.
+  tags: openapi,swagger,api,recon,artex
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/openapi.json"
+      - "{{BaseURL}}/swagger.json"
+      - "{{BaseURL}}/v3/api-docs"
+      - "{{BaseURL}}/api/openapi.json"
+      - "{{BaseURL}}/api/swagger.json"
+    stop-at-first-match: false
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: header
+        words:
+          - "application/json"
+      - type: word
+        part: body
+        words:
+          - '"openapi"'
+          - '"swagger"'
+        condition: or
+      - type: word
+        part: body
+        words:
+          - '"paths"'

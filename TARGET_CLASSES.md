@@ -19,14 +19,14 @@ baked, playbook shipped, parse-tested) or **installed** (tool present, no playbo
 
 | Class | Lane (skills/) | Tools | Status (2026-11-29) |
 |---|---|---|---|
-| Web apps / APIs | api-recon, api-security, web-authz-session | nuclei 89K+ templates, httpx, subfinder, katana, ffuf, dalfox, sqlmap, nikto, whatweb, semgrep, zap 2.17.0 (built 2026-11-27) | live-run 2026-11-27 (dmeomaha.com, task #4) |
+| Web apps / APIs | api-recon, api-security, web-authz-session | nuclei 89K+ templates + `/opt/nuclei-custom/` high-signal pack, httpx, subfinder, katana, ffuf, dalfox, sqlmap, nikto, whatweb, semgrep, zap 2.17.0, schemathesis 4.34.4, gql-audit, spa-recon (Playwright→proxy) | live-run 2026-11-27 (dmeomaha.com, task #4) + Track 4 arsenal 2026-12-01 |
 | WordPress | wordpress-recon | 89K Wordfence nuclei templates, nuclei, wpscan 3.8.28 (built 2026-11-27) | live-run 2026-11-27 (dmeomaha.com, task #4) |
-| BaaS backends (Base44/Supabase/Firebase) | baas-platform-recon | JS-bundle key extraction, PostgREST probes | live-run 2026-11-27 (dmeomaha.com, task #4) |
+| BaaS backends (Base44/Supabase/Firebase) | baas-platform-recon | `spa-recon` (Playwright→proxy bundle/JWT/XHR harvester), `/opt/nuclei-custom/` BaaS pack, PostgREST probes | live-run 2026-11-27 (dmeomaha.com, task #4) + Track 4 arsenal 2026-12-01 |
 | TLS / browser-facing config | tls-config-baseline | testssl.sh, nmap ssl scripts | live-run 2026-11-27 (dmeomaha.com, task #4) + offline drill 2026-11-29 (loopback TLS, grade T, 7 findings — P3 matrix) |
 | LLM jailbreak / prompt injection | (runbook) | garak (vendored), Strix 1.7.1 (scanbox, verified running) | tool-verified; no target run yet |
 | Agent toolchain (MCP client configuration) | [mcp-config-review](skills/mcp-config-review/SKILL.md) | Offline checker for HTTP URLs and wildcard tool approvals in operator-supplied redacted exports; no server connections. Separate vendor tools: agentshield, mcp-shodan (not invoked). | Offline only; runtime permissions not assessed |
 | Agent playbooks / skill files | skill-audit | SkillSpector, semgrep | built (used on ARTEX's own skills) |
-| Cloud (AWS/GCP/Azure) | **cloud-recon** (new) | aws cli v2 2.42.4, gcloud 594.0.1, trivy config, prowler 5.52.0, scout-suite 5.14.0, checkov 3.4.11, pacu 1.7.0 (built 2026-11-27) | built 2026-11-27 + IaC drill 2026-11-29 (checkov public-S3 → 8 failed; live AWS half needs client creds) |
+| Cloud (AWS/GCP/Azure) | **cloud-recon** (new) | aws cli v2 2.42.4, gcloud 594.0.1, **azure-cli (`az`) 2.94.0** (baked 2026-12-01), trivy config, prowler 5.52.0, scout-suite 5.14.0, checkov 3.4.11, pacu 1.7.0 | built 2026-11-27 + IaC drill 2026-11-29 + `az` baked 2026-12-01 |
 | CI/CD + git + pipeline secrets | **cicd-git-secrets** (new) | gitleaks 8.30.1, trufflehog 3.100.1, trivy, semgrep (gh referenced by playbook but NOT baked) | built 2026-11-26 + offline drill 2026-11-29 (gitleaks caught planted slack-bot-token) |
 | Kubernetes / containers | **k8s-cluster-audit** (new) | helm 3.18.6, kube-hunter 0.6.8, trivy image, K8s API, kubectl v1.37.3 (baked 2026-11-29) | built 2026-11-26; kubectl added 2026-11-29 (offline drill: refused loopback cleanly — P3 matrix) |
 | Mobile (APK/IPA) | **mobile-app-testing** (new) | apktool 3.0.3, jadx 1.5.7, OpenJDK 17, strings/xxd | built 2026-11-26 + tool-present 2026-11-29 (apktool 3.0.3/smali 3.0.9; needs a real signed APK to drill) |

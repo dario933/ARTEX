@@ -810,6 +810,38 @@ RUN set -eux; \
     rm -rf /tmp/build-gx; \
     pkill -f '[g]atetools/gxmock' 2>/dev/null || true; \
     echo "P3 bake: exploitctl gate + gxmock drill sink live (refusals proven, marker round-trip proven)"
+
+# Track 4 — Stronger Offensive Arsenal (placed after P3 so cached layers above stay warm):
+#   1. Azure CLI (az) in isolated /opt/azvenv (completes AWS/GCP/Azure 3-cloud coverage)
+#   2. Schemathesis OpenAPI/GraphQL schema fuzzer in isolated /opt/apifuzzvenv
+#   3. spa-recon (Playwright->ARTEX proxy authenticated SPA/BaaS harvester) + gql-audit
+#   4. Custom high-signal Nuclei BaaS/GraphQL/OpenAPI/CORS/exposure templates (/opt/nuclei-custom)
+ARG AZURE_CLI_VERSION=2.94.0
+ARG SCHEMATHESIS_VERSION=4.34.4
+RUN set -eux; \
+    python3 -m venv /opt/azvenv; \
+    /opt/azvenv/bin/pip install --no-cache-dir "azure-cli==${AZURE_CLI_VERSION}"; \
+    ln -sf /opt/azvenv/bin/az /usr/local/bin/az; \
+    AZURE_CONFIG_DIR=/tmp/az-check az version >/dev/null; \
+    rm -rf /tmp/az-check; \
+    python3 -m venv /opt/apifuzzvenv; \
+    /opt/apifuzzvenv/bin/pip install --no-cache-dir "schemathesis==${SCHEMATHESIS_VERSION}"; \
+    ln -sf /opt/apifuzzvenv/bin/schemathesis /usr/local/bin/schemathesis; \
+    schemathesis --version
+COPY tools/spa-recon /app/tools/spa-recon
+COPY tools/gql-audit /app/tools/gql-audit
+COPY templates/nuclei-custom/ /opt/nuclei-custom/
+RUN set -eux; \
+    chmod 0755 /app/tools/spa-recon /app/tools/gql-audit; \
+    node --check /app/tools/spa-recon; \
+    python3 -c "import py_compile; py_compile.compile('/app/tools/gql-audit', doraise=True)"; \
+    install -m 0755 /app/tools/spa-recon /usr/local/bin/spa-recon; \
+    install -m 0755 /app/tools/gql-audit /usr/local/bin/gql-audit; \
+    spa-recon --help >/dev/null; \
+    gql-audit --help >/dev/null; \
+    HOME=/tmp/nuclei-val nuclei -validate -t /opt/nuclei-custom/; \
+    rm -rf /tmp/nuclei-val
+
 # Agent processes run as the executor with HOME and XDG_CACHE_HOME in the data
 # directory (server/execpriv_unix.go); the browsers installed above stay in root's
 # cache, which /root's 0711 lets the executor reach.

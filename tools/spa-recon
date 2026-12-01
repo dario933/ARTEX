@@ -1,0 +1,301 @@
+#!/usr/bin/env node
+"use strict";
+
+// spa-recon: Bounded Playwright SPA reconnaissance tool wired to ARTEX's MITM
+// recording proxy (HTTP_PROXY / http://127.0.0.1:8788). Harvests live XHR/fetch/
+// GraphQL/WebSocket traffic, JS bundle BaaS/API/JWT indicators, DOM forms, and
+// client-side routes while recording every request into ARTEX's traffic store.
+
+const fs = require("node:fs");
+const path = require("node:path");
+const { execSync } = require("node:child_process");
+
+function usage(code = 0) {
+  const text = `Usage: spa-recon --url <http(s)://...> [options]
+
+Options:
+  --url URL              Target URL to render and harvest (required)
+  --proxy URL            HTTP proxy URL (default: $HTTP_PROXY or http://127.0.0.1:8788; "none" disables)
+  --header "K: V"        Extra HTTP header (repeatable)
+  --cookie "k=v"         Cookie header value sent on target origin (repeatable)
+  --click-nav            Safely click up to 8 read-only nav/tab links to trigger lazy routes
+  --wait-ms N            Post-load settle wait in ms (default: 2500, max: 15000)
+  --timeout-ms N         Navigation timeout in ms (default: 25000, max: 60000)
+  --out FILE             Write full JSON report to FILE (still prints concise JSON summary)
+  -h, --help             Show this help
+`;
+  (code === 0 ? process.stdout : process.stderr).write(text);
+  process.exit(code);
+}
+
+function parseArgs(argv) {
+  const opts = {
+    url: "",
+    proxy: process.env.HTTP_PROXY || process.env.http_proxy || "http://127.0.0.1:8788",
+    headers: {},
+    cookies: [],
+    clickNav: false,
+    waitMs: 2500,
+    timeoutMs: 25000,
+    out: "",
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "-h" || a === "--help") usage(0);
+    else if (a === "--click-nav") opts.clickNav = true;
+    else if (a === "--url" && i + 1 < argv.length) opts.url = argv[++i];
+    else if (a === "--proxy" && i + 1 < argv.length) opts.proxy = argv[++i];
+    else if (a === "--out" && i + 1 < argv.length) opts.out = argv[++i];
+    else if (a === "--wait-ms" && i + 1 < argv.length) {
+      const v = Number.parseInt(argv[++i], 10);
+      if (!Number.isFinite(v) || v < 0 || v > 15000) usage(2);
+      opts.waitMs = v;
+    } else if (a === "--timeout-ms" && i + 1 < argv.length) {
+      const v = Number.parseInt(argv[++i], 10);
+      if (!Number.isFinite(v) || v < 1000 || v > 60000) usage(2);
+      opts.timeoutMs = v;
+    } else if (a === "--header" && i + 1 < argv.length) {
+      const raw = argv[++i];
+      const idx = raw.indexOf(":");
+      if (idx <= 0) usage(2);
+      opts.headers[raw.slice(0, idx).trim()] = raw.slice(idx + 1).trim();
+    } else if (a === "--cookie" && i + 1 < argv.length) {
+      opts.cookies.push(argv[++i]);
+    } else {
+      process.stderr.write(`spa-recon: unknown or incomplete argument: ${a}\n`);
+      usage(2);
+    }
+  }
+  if (!opts.url) usage(2);
+  let parsed;
+  try {
+    parsed = new URL(opts.url);
+  } catch {
+    process.stderr.write(`spa-recon: invalid URL: ${opts.url}\n`);
+    process.exit(2);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    process.stderr.write("spa-recon: only http:// and https:// URLs are supported\n");
+    process.exit(2);
+  }
+  return opts;
+}
+
+function loadPlaywright() {
+  const candidates = ["playwright"];
+  try {
+    const globalRoot = execSync("npm root -g", { encoding: "utf8", timeout: 5000 }).trim();
+    if (globalRoot) {
+      candidates.push(path.join(globalRoot, "playwright"));
+      candidates.push(path.join(globalRoot, "@playwright/mcp/node_modules/playwright-core"));
+    }
+  } catch {
+    // ignore
+  }
+  for (const mod of candidates) {
+    try {
+      return require(mod);
+    } catch {
+      // try next
+    }
+  }
+  throw new Error("playwright module not found (checked local and global npm root)");
+}
+
+function decodeJwtPayload(token) {
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return null;
+    const raw = Buffer.from(parts[1].replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8");
+    const obj = JSON.parse(raw);
+    const keep = {};
+    for (const k of ["iss", "aud", "role", "sub", "ref", "exp"]) {
+      if (obj[k] !== undefined) keep[k] = obj[k];
+    }
+    return keep;
+  } catch {
+    return null;
+  }
+}
+
+function scanScriptText(url, text, findings) {
+  if (!text) return;
+  const maxScan = text.length > 1500000 ? text.slice(0, 1500000) : text;
+  const apiRe = /["'`](\/(?:api|v[1-9]|rest\/v1|entities|graphql|auth\/v1|functions)\/[A-Za-z0-9_.:{}-]+(?:\/[A-Za-z0-9_.:{}-]+)*)["'`]/g;
+  let m;
+  while ((m = apiRe.exec(maxScan)) !== null) {
+    findings.bundleEndpoints.add(m[1]);
+    if (findings.bundleEndpoints.size >= 200) break;
+  }
+  const baasPatterns = [
+    ["supabase", /https?:\/\/[a-z0-9-]+\.supabase\.co[^\s"'`<>]*/gi],
+    ["firebase", /https?:\/\/[a-z0-9-]+\.(?:firebaseio\.com|firebaseapp\.com)[^\s"'`<>]*/gi],
+    ["base44", /base44|\/api\/apps\/[a-z0-9_-]+\/entities\//gi],
+    ["postgrest", /\/rest\/v1\/[a-z0-9_-]+/gi],
+    ["graphql", /["'`](\/[^\s"'`]*graphql[^\s"'`]*)["'`]/gi],
+  ];
+  for (const [kind, re] of baasPatterns) {
+    re.lastIndex = 0;
+    let hits = 0;
+    while ((m = re.exec(maxScan)) !== null && hits < 15) {
+      findings.baasSignals.add(`${kind}:${(m[1] || m[0]).slice(0, 140)}`);
+      hits++;
+    }
+  }
+  const jwtRe = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
+  let jhits = 0;
+  while ((m = jwtRe.exec(maxScan)) !== null && jhits < 5) {
+    const claims = decodeJwtPayload(m[0]);
+    if (claims && Object.keys(claims).length > 0) {
+      findings.jwts.push({ source: url, claims, preview: `${m[0].slice(0, 16)}...` });
+      jhits++;
+    }
+  }
+}
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  const { chromium } = loadPlaywright();
+
+  const launchOpts = {
+    headless: true,
+    args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+  };
+  if (opts.proxy && opts.proxy.toLowerCase() !== "none") {
+    launchOpts.proxy = { server: opts.proxy };
+  }
+
+  const browser = await chromium.launch(launchOpts);
+  const endpoints = [];
+  const seenEndpoints = new Set();
+  const websockets = new Set();
+  const scriptUrls = new Set();
+  const findings = {
+    bundleEndpoints: new Set(),
+    baasSignals: new Set(),
+    jwts: [],
+  };
+
+  try {
+    const extraHTTPHeaders = { ...opts.headers };
+    if (opts.cookies.length > 0) {
+      extraHTTPHeaders.Cookie = opts.cookies.join("; ");
+    }
+    const context = await browser.newContext({
+      ignoreHTTPSErrors: true,
+      extraHTTPHeaders,
+      viewport: { width: 1366, height: 900 },
+    });
+    const page = await context.newPage();
+
+    page.on("websocket", (ws) => {
+      if (websockets.size < 50) websockets.add(ws.url());
+    });
+
+    page.on("response", async (resp) => {
+      try {
+        const req = resp.request();
+        const rtype = req.resourceType();
+        const url = resp.url();
+        const status = resp.status();
+        const ct = (resp.headers()["content-type"] || "").toLowerCase();
+
+        if (rtype === "xhr" || rtype === "fetch" || ct.includes("application/json") || url.includes("/api/") || url.includes("graphql")) {
+          const key = `${req.method()} ${url}`;
+          if (!seenEndpoints.has(key) && endpoints.length < 250) {
+            seenEndpoints.add(key);
+            endpoints.push({ method: req.method(), url, status, resource_type: rtype, content_type: ct.split(";")[0] });
+          }
+        }
+        if ((rtype === "script" || ct.includes("javascript")) && scriptUrls.size < 40 && !scriptUrls.has(url)) {
+          scriptUrls.add(url);
+          const body = await resp.text().catch(() => "");
+          scanScriptText(url, body, findings);
+        }
+      } catch {
+        // best-effort response capture
+      }
+    });
+
+    const navResp = await page.goto(opts.url, { waitUntil: "networkidle", timeout: opts.timeoutMs }).catch(async () => {
+      return page.goto(opts.url, { waitUntil: "domcontentloaded", timeout: opts.timeoutMs });
+    });
+    await page.waitForTimeout(opts.waitMs);
+
+    if (opts.clickNav) {
+      const origin = new URL(opts.url).origin;
+      const clicked = new Set();
+      const locators = page.locator("nav a[href], [role='tab'], header a[href]");
+      const count = Math.min(await locators.count(), 16);
+      for (let i = 0; i < count && clicked.size < 8; i++) {
+        try {
+          const el = locators.nth(i);
+          const href = (await el.getAttribute("href")) || "";
+          const text = ((await el.innerText().catch(() => "")) || "").trim().toLowerCase();
+          if (/logout|sign ?out|delete|remove|destroy|reset/i.test(text + " " + href)) continue;
+          if (href && /^https?:\/\//i.test(href) && !href.startsWith(origin)) continue;
+          const key = href || text;
+          if (!key || clicked.has(key)) continue;
+          clicked.add(key);
+          await el.click({ timeout: 2500 }).catch(() => {});
+          await page.waitForTimeout(500);
+        } catch {
+          // continue
+        }
+      }
+    }
+
+    const dom = await page.evaluate(() => {
+      const forms = Array.from(document.querySelectorAll("form")).slice(0, 30).map((f) => ({
+        action: f.getAttribute("action") || "",
+        method: (f.getAttribute("method") || "GET").toUpperCase(),
+        inputs: Array.from(f.querySelectorAll("input,select,textarea")).slice(0, 20).map((el) => ({
+          name: el.getAttribute("name") || el.id || "",
+          type: el.getAttribute("type") || el.tagName.toLowerCase(),
+        })),
+      }));
+      const routes = Array.from(new Set(
+        Array.from(document.querySelectorAll("a[href]"))
+          .map((a) => a.getAttribute("href") || "")
+          .filter((h) => h && (h.startsWith("/") || h.startsWith("#/")))
+      )).slice(0, 100);
+      return {
+        title: document.title || "",
+        final_url: location.href,
+        has_next_data: Boolean(document.getElementById("__NEXT_DATA__")),
+        forms,
+        routes,
+      };
+    });
+
+    const report = {
+      target: opts.url,
+      proxy: launchOpts.proxy ? launchOpts.proxy.server : "none",
+      status: navResp ? navResp.status() : 0,
+      title: dom.title,
+      final_url: dom.final_url,
+      has_next_data: dom.has_next_data,
+      live_endpoints: endpoints,
+      websockets: Array.from(websockets),
+      scripts_scanned: scriptUrls.size,
+      bundle_endpoints: Array.from(findings.bundleEndpoints).sort(),
+      baas_signals: Array.from(findings.baasSignals).sort(),
+      jwts: findings.jwts,
+      forms: dom.forms,
+      client_routes: dom.routes,
+    };
+
+    const json = JSON.stringify(report, null, 2);
+    if (opts.out) {
+      fs.writeFileSync(opts.out, json + "\n", "utf8");
+    }
+    process.stdout.write(json + "\n");
+  } finally {
+    await browser.close();
+  }
+}
+
+main().catch((err) => {
+  process.stderr.write(`spa-recon: error: ${err && err.message ? err.message : String(err)}\n`);
+  process.exit(1);
+});

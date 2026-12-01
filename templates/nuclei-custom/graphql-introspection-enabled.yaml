@@ -1,0 +1,31 @@
+id: artex-graphql-introspection
+
+info:
+  name: GraphQL Introspection Enabled
+  author: artex
+  severity: medium
+  description: Detects GraphQL endpoints that permit unauthenticated __schema introspection queries.
+  tags: graphql,api,introspection,artex
+
+http:
+  - method: POST
+    path:
+      - "{{BaseURL}}/graphql"
+      - "{{BaseURL}}/api/graphql"
+      - "{{BaseURL}}/v1/graphql"
+      - "{{BaseURL}}/query"
+    headers:
+      Content-Type: application/json
+    body: '{"query":"{ __schema { queryType { name } types { name } } }"}'
+    stop-at-first-match: true
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        words:
+          - '"__schema"'
+          - '"queryType"'
+        condition: and

@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""gql-audit: Focused, read-only GraphQL security auditor for ARTEX.
+
+Checks a target GraphQL endpoint for:
+  1. Full & minimal introspection (__schema)
+  2. Field suggestion leakage (Did you mean ...?)
+  3. Query batching (JSON array queries)
+  4. Alias overloading (repeated aliased __typename)
+  5. GET-method query execution (CSRF exposure surface)
+  6. Debug/tracing extension leakage
+
+Respects HTTP_PROXY / HTTPS_PROXY (ARTEX recording proxy 127.0.0.1:8788) so
+every confirming probe is automatically captured in ARTEX's traffic store.
+"""
+
+import argparse
+import json
+import ssl
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+def make_opener(insecure: bool):
+    handlers = []
+    if insecure:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        handlers.append(urllib.request.HTTPSHandler(context=ctx))
+    return urllib.request.build_opener(*handlers)
+
+
+def send(opener, method: str, url: str, headers: dict, body: bytes | None, timeout: float):
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(512 * 1024)
+            return resp.status, dict(resp.headers), raw.decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        raw = exc.read(128 * 1024) if exc.fp else b""
+        return exc.code, dict(exc.headers or {}), raw.decode("utf-8", errors="replace")
+    except Exception as exc:
+        return 0, {}, f"transport error: {exc}"
+
+
+def parse_json(text: str):
+    try:
+        return json.loads(text)
+    except Exception:
+        return None
+
+
+def audit(url: str, extra_headers: dict, timeout: float, insecure: bool) -> dict:
+    opener = make_opener(insecure)
+    base_headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "artex-gql-audit/1.0",
+        **extra_headers,
+    }
+    findings = []
+    checks = {}
+
+    # 1. Introspection
+    intro_q = {"query": "{ __schema { queryType { name } mutationType { name } types { name kind } } }"}
+    st, _, txt = send(opener, "POST", url, base_headers, json.dumps(intro_q).encode(), timeout)
+    obj = parse_json(txt)
+    schema = (obj or {}).get("data", {}).get("__schema") if isinstance(obj, dict) else None
+    if st == 200 and isinstance(schema, dict) and isinstance(schema.get("types"), list):
+        type_names = [t.get("name") for t in schema["types"] if isinstance(t, dict) and t.get("name") and not str(t["name"]).startswith("__")]
+        checks["introspection"] = {"enabled": True, "status": st, "custom_type_count": len(type_names), "sample_types": type_names[:20]}
+        findings.append({
+            "id": "graphql-introspection",
+            "severity": "medium",
+            "title": "GraphQL introspection enabled",
+            "detail": f"__schema returned {len(type_names)} non-internal types (sample: {', '.join(type_names[:8])}).",
+        })
+    else:
+        checks["introspection"] = {"enabled": False, "status": st}
+
+    # 2. Field suggestions
+    sugg_q = {"query": "{ __typenam }"}
+    st, _, txt = send(opener, "POST", url, base_headers, json.dumps(sugg_q).encode(), timeout)
+    if "did you mean" in txt.lower():
+        checks["field_suggestions"] = {"enabled": True, "status": st}
+        findings.append({
+            "id": "graphql-field-suggestions",
+            "severity": "low",
+            "title": "GraphQL field suggestions enabled",
+            "detail": "Error response leaked schema suggestions ('Did you mean ...'), enabling schema reconstruction even when introspection is off.",
+        })
+    else:
+        checks["field_suggestions"] = {"enabled": False, "status": st}
+
+    # 3. Query batching
+    batch_q = [{"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}]
+    st, _, txt = send(opener, "POST", url, base_headers, json.dumps(batch_q).encode(), timeout)
+    bobj = parse_json(txt)
+    if st == 200 and isinstance(bobj, list) and len(bobj) == 3 and all(isinstance(x, dict) and "data" in x for x in bobj):
+        checks["batching"] = {"enabled": True, "status": st, "returned": len(bobj)}
+        findings.append({
+            "id": "graphql-query-batching",
+            "severity": "low",
+            "title": "GraphQL array query batching enabled",
+            "detail": "Endpoint executed a 3-operation JSON array batch in a single HTTP request (potential rate-limit bypass).",
+        })
+    else:
+        checks["batching"] = {"enabled": False, "status": st}
+
+    # 4. Alias overloading (safe bounded 12-alias probe)
+    aliases = " ".join(f"a{i}: __typename" for i in range(12))
+    alias_q = {"query": "{ " + aliases + " }"}
+    st, _, txt = send(opener, "POST", url, base_headers, json.dumps(alias_q).encode(), timeout)
+    aobj = parse_json(txt)
+    adata = (aobj or {}).get("data") if isinstance(aobj, dict) else None
+    if st == 200 and isinstance(adata, dict) and sum(1 for i in range(12) if f"a{i}" in adata) == 12:
+        checks["alias_overloading"] = {"allowed": True, "status": st, "aliases_executed": 12}
+        findings.append({
+            "id": "graphql-alias-overloading",
+            "severity": "info",
+            "title": "GraphQL alias overloading permitted (12 aliases)",
+            "detail": "Endpoint resolved 12 aliased root selections in one operation without alias count limiting.",
+        })
+    else:
+        checks["alias_overloading"] = {"allowed": False, "status": st}
+
+    # 5. GET-method query execution
+    get_headers = {k: v for k, v in base_headers.items() if k.lower() != "content-type"}
+    sep = "&" if "?" in url else "?"
+    get_url = f"{url}{sep}query={urllib.parse.quote('{__typename}')}"
+    st, _, txt = send(opener, "GET", get_url, get_headers, None, timeout)
+    gobj = parse_json(txt)
+    if st == 200 and isinstance(gobj, dict) and isinstance(gobj.get("data"), dict) and "__typename" in gobj["data"]:
+        checks["get_query_enabled"] = {"enabled": True, "status": st}
+        findings.append({
+            "id": "graphql-get-enabled",
+            "severity": "info",
+            "title": "GraphQL accepts GET queries",
+            "detail": "Endpoint executed a GraphQL query via HTTP GET; verify mutations are strictly rejected on GET to prevent CSRF.",
+        })
+    else:
+        checks["get_query_enabled"] = {"enabled": False, "status": st}
+
+    # 6. Debug / tracing extensions leak
+    exts = (aobj or {}).get("extensions") if isinstance(aobj, dict) else None
+    if isinstance(exts, dict) and any(k in exts for k in ("tracing", "debug", "sql", "stacktrace")):
+        checks["debug_extensions"] = {"leaked": True, "keys": sorted(exts.keys())}
+        findings.append({
+            "id": "graphql-debug-extensions",
+            "severity": "low",
+            "title": "GraphQL debug/tracing extensions exposed",
+            "detail": f"Response extensions exposed internal keys: {', '.join(sorted(exts.keys()))}.",
+        })
+    else:
+        checks["debug_extensions"] = {"leaked": False}
+
+    return {"target": url, "checks": checks, "findings": findings}
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="gql-audit", description="Read-only GraphQL security auditor for ARTEX")
+    ap.add_argument("-u", "--url", required=True, help="GraphQL endpoint URL (http:// or https://)")
+    ap.add_argument("-H", "--header", action="append", default=[], help="Extra header 'Name: Value' (repeatable)")
+    ap.add_argument("--timeout", type=float, default=15.0, help="Per-request timeout in seconds (default: 15)")
+    ap.add_argument("-k", "--insecure", action="store_true", help="Skip TLS certificate verification (useful with MITM CA)")
+    args = ap.parse_args(argv)
+
+    parsed = urllib.parse.urlsplit(args.url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        sys.stderr.write("gql-audit: --url must be a valid http:// or https:// URL\n")
+        return 2
+
+    headers = {}
+    for h in args.header:
+        if ":" not in h:
+            sys.stderr.write(f"gql-audit: invalid header (expected Name: Value): {h}\n")
+            return 2
+        k, v = h.split(":", 1)
+        headers[k.strip()] = v.strip()
+
+    res = audit(args.url, headers, args.timeout, args.insecure)
+    sys.stdout.write(json.dumps(res, indent=2) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

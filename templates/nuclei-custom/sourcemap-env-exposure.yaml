@@ -1,0 +1,24 @@
+id: artex-env-git-exposure
+
+info:
+  name: Exposed Environment File or Git Repository Metadata
+  author: artex
+  severity: high
+  description: Detects publicly readable .env files or .git/HEAD metadata on web roots.
+  tags: exposure,config,git,artex
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.env"
+      - "{{BaseURL}}/.git/HEAD"
+    stop-at-first-match: false
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        regex:
+          - '(^ref:\s*refs/heads/|^[A-Z][A-Z0-9_]{2,}=[^\r\n]+)'

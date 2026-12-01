@@ -56,9 +56,11 @@ This skill **only performs API / parameter-surface reconnaissance**; it is not t
 
 | Run mode | Engine | Best for |
 |---|---|---|
-| **depth** | `runtime_harvest.js` (Puppeteer) | API inventory, METHOD/params/response bodies, WS/SSE, reproducible batch runs |
-| **coverage** | browser + `preload.js` | Clicking tabs/modals/tables for deeper feature coverage |
-| **both** | depth then coverage | Most complete, most time-consuming |
+| **depth** | `spa-recon` (Playwright → ARTEX proxy) or `runtime_harvest.js` | Live XHR/fetch/GraphQL/WS capture routed directly through `HTTP_PROXY` (`127.0.0.1:8788`), plus JS bundle endpoint/BaaS/JWT extraction |
+| **coverage** | `spa-recon --click-nav` or browser + `preload.js` | Clicking safe read-only tabs/nav items for deeper SPA route coverage |
+| **both** | `spa-recon --url <URL> --click-nav --out recon/spa.json` then static harvest | Fastest complete SPA + BaaS + API inventory with automatic traffic recording |
+
+> **Baked CLI quick-start (preferred in container):** `spa-recon --url <URL> --click-nav --out recon/spa.json` uses the container's built-in Playwright Chromium routed through `$HTTP_PROXY` (`127.0.0.1:8788`), so every discovered request is simultaneously logged in ARTEX's traffic store for proof binding. Pair with `nuclei -u <URL> -t /opt/nuclei-custom/openapi-swagger-exposed.yaml -t /opt/nuclei-custom/graphql-introspection-enabled.yaml` to spot specs immediately.
 
 **Parameter methodology** (no universal script): paths via harvest/regex; parameters via **anchor window expansion + UI binding chains + multi-sample diff + error-driven inference** (grep recipes in [reference.md](reference.md) section J).
 

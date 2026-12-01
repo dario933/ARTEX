@@ -21,7 +21,12 @@ Attribution: adapted from the `api-security` playbook of [zhaoxuya520/reverse-sk
 ### Phase 1: discovery (handoff from api-recon)
 
 - Spec sources: `/swagger.json`, `/openapi.json`, `/api-docs`, `/graphql`, JS bundles, robots.txt.
-- Undocumented path brute force: ffuf or kiterunner with API wordlists.
+- Baked fast probes (all route through `$HTTP_PROXY` so confirming traffic records cleanly):
+  - `spa-recon --url <URL> --click-nav` (optional `--header "Authorization: Bearer ..."` / `--cookie "k=v"`) to harvest live authenticated XHR/fetch/GraphQL traffic and bundle routes.
+  - `gql-audit -u <URL>/graphql -k` for read-only GraphQL introspection, field suggestions, batching, alias overloading, GET-query CSRF surface, and debug extension leaks.
+  - `schemathesis run <spec-url-or-file> --url <base-url> --checks not_a_server_error,status_code_conformance --max-examples 5` for bounded OpenAPI/GraphQL schema-driven fuzzing (keep `--max-examples` small and avoid destructive verbs unless explicitly in scope).
+  - `nuclei -u <URL> -t /opt/nuclei-custom/` for high-signal BaaS, GraphQL, OpenAPI, CORS-with-credentials, and `.env`/`.git` checks.
+- Undocumented path brute force: ffuf with API wordlists.
 - GraphQL introspection, three tiers: the full introspection query; a trimmed query if the full one is blocked; minimal `__schema { types { name } }` as the last probe.
 
 ### Phase 2: authentication

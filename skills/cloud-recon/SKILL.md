@@ -20,7 +20,8 @@ Cloud findings almost never start from a port scan: they start from a credential
 
 - [ ] AWS: `aws sts get-caller-identity` (who you are, in which account), `aws iam list-roles`, `aws s3api list-buckets`, `aws ec2 describe-instances --query 'Reservations[].Instances[].[{Id:InstanceId,Type:InstanceType,Ip:PrivateIpAddress}]'`, `aws cloudtrail describe-trails`.
 - [ ] GCP: `gcloud projects list`, `gcloud storage ls`, `gcloud compute instances list`, `gcloud iam list-roles` for role enumeration.
-- [ ] Record every error: `AccessDenied`, `NoSuchBucket`, `permission denied` are evidence of what the policy does and does not allow — quote them.
+- [ ] Azure (`az` baked in `/opt/azvenv`): `az account show`, `az account list`, `az role assignment list --all`, `az storage account list`, `az keyvault list`, `az ad signed-in-user show` (strictly read-only; set `AZURE_CONFIG_DIR` to a writable run dir when executing as non-root).
+- [ ] Record every error: `AccessDenied`, `NoSuchBucket`, `AuthorizationFailed`, `permission denied` are evidence of what the policy does and does not allow — quote them.
 
 ### 2. Storage
 

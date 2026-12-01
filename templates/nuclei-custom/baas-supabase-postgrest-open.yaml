@@ -1,0 +1,31 @@
+id: artex-baas-supabase-postgrest
+
+info:
+  name: Supabase / PostgREST OpenAPI Schema Exposed
+  author: artex
+  severity: low
+  description: Detects an exposed PostgREST / Supabase /rest/v1/ OpenAPI specification advertising database tables and RPC endpoints.
+  tags: baas,supabase,postgrest,api,artex
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/rest/v1/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: header
+        words:
+          - "application/openapi+json"
+          - "application/json"
+        condition: or
+      - type: word
+        part: body
+        words:
+          - '"swagger"'
+          - '"paths"'
+          - '"definitions"'
+        condition: and
